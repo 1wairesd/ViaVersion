@@ -22,7 +22,6 @@ import com.viaversion.viaversion.api.connection.UserConnection;
 import com.viaversion.viaversion.api.data.MappingData;
 import com.viaversion.viaversion.api.data.MappingDataBase;
 import com.viaversion.viaversion.api.minecraft.RegistryEntry;
-import com.viaversion.viaversion.api.minecraft.data.StructuredDataKey;
 import com.viaversion.viaversion.api.minecraft.entities.EntityTypes1_21_2;
 import com.viaversion.viaversion.api.protocol.AbstractProtocol;
 import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
@@ -36,6 +35,9 @@ import com.viaversion.viaversion.api.type.types.misc.ParticleType;
 import com.viaversion.viaversion.api.type.types.version.VersionedTypes;
 import com.viaversion.viaversion.api.type.types.version.VersionedTypesHolder;
 import com.viaversion.viaversion.protocols.base.ClientboundLoginPackets;
+import com.viaversion.viaversion.protocols.v1_8to1_9.Protocol1_8To1_9;
+import com.viaversion.viaversion.protocols.v1_8to1_9.packet.ServerboundPackets1_8;
+import com.viaversion.viaversion.protocols.v1_8to1_9.storage.MovementTracker;
 import com.viaversion.viaversion.protocols.v1_20_3to1_20_5.packet.ServerboundConfigurationPackets1_20_5;
 import com.viaversion.viaversion.protocols.v1_20_3to1_20_5.packet.ServerboundPacket1_20_5;
 import com.viaversion.viaversion.protocols.v1_20_3to1_20_5.packet.ServerboundPackets1_20_5;
@@ -50,13 +52,11 @@ import com.viaversion.viaversion.protocols.v1_21to1_21_2.rewriter.BlockItemPacke
 import com.viaversion.viaversion.protocols.v1_21to1_21_2.rewriter.ComponentRewriter1_21_2;
 import com.viaversion.viaversion.protocols.v1_21to1_21_2.rewriter.EntityPacketRewriter1_21_2;
 import com.viaversion.viaversion.protocols.v1_21to1_21_2.rewriter.ParticleRewriter1_21_2;
-import com.viaversion.viaversion.protocols.v1_21to1_21_2.storage.BundleStateTracker;
 import com.viaversion.viaversion.protocols.v1_21to1_21_2.storage.ChunkLoadTracker;
 import com.viaversion.viaversion.protocols.v1_21to1_21_2.storage.EntityTracker1_21_2;
-import com.viaversion.viaversion.protocols.v1_21to1_21_2.storage.GroundFlagTracker;
 import com.viaversion.viaversion.protocols.v1_21to1_21_2.storage.LastExplosionPowerStorage;
 import com.viaversion.viaversion.protocols.v1_21to1_21_2.storage.PlayerPositionStorage;
-import com.viaversion.viaversion.protocols.v1_21to1_21_2.storage.TeleportAckCancelStorage;
+import com.viaversion.viaversion.protocols.v1_21to1_21_2.storage.ProtocolStorables1_21_2;
 import com.viaversion.viaversion.rewriter.BlockRewriter;
 import com.viaversion.viaversion.rewriter.RegistryDataRewriter;
 import com.viaversion.viaversion.rewriter.SoundRewriter;
@@ -94,7 +94,21 @@ public final class Protocol1_21To1_21_2 extends AbstractProtocol<ClientboundPack
         registerServerbound(ServerboundConfigurationPackets1_20_5.CLIENT_INFORMATION, this::clientInformation);
 
         cancelServerbound(ServerboundPackets1_21_2.BUNDLE_ITEM_SELECTED);
-        cancelServerbound(ServerboundPackets1_21_2.CLIENT_TICK_END);
+        registerServerbound(ServerboundPackets1_21_2.CLIENT_TICK_END, null, wrapper -> {
+            wrapper.cancel();
+
+            // Use this to send required player move statuses on 1.8 servers
+            if (wrapper.user().getProtocolInfo().serverProtocolVersion().olderThanOrEqualTo(ProtocolVersion.v1_8)) {
+                final MovementTracker tracker = wrapper.user().get(MovementTracker.class);
+                if (tracker == null || tracker.endClientTick() || !entityRewriter.tracker(wrapper.user()).hasClientEntityId() || !tracker.countMovement()) {
+                    return;
+                }
+
+                final PacketWrapper movement = wrapper.create(ServerboundPackets1_8.MOVE_PLAYER_STATUS_ONLY);
+                movement.write(Types.BOOLEAN, tracker.isGround());
+                movement.sendToServer(Protocol1_8To1_9.class);
+            }
+        });
 
         registerClientbound(State.LOGIN, ClientboundLoginPackets.LOGIN_FINISHED, wrapper -> {
             wrapper.passthrough(Types.UUID); // UUID
@@ -148,7 +162,7 @@ public final class Protocol1_21To1_21_2 extends AbstractProtocol<ClientboundPack
         appendClientbound(ClientboundPackets1_21.UPDATE_ATTRIBUTES, wrapper -> {
             wrapper.resetReader();
             final int entityId = wrapper.passthrough(Types.VAR_INT);
-            final EntityTracker1_21_2 entityTracker = wrapper.user().getEntityTracker(Protocol1_21To1_21_2.class);
+            final EntityTracker1_21_2 entityTracker = wrapper.user().getEntityTracker(this);
             if (entityId != entityTracker.clientEntityId()) {
                 return;
             }
@@ -191,10 +205,14 @@ public final class Protocol1_21To1_21_2 extends AbstractProtocol<ClientboundPack
             }
         });
 
-        registerClientbound(ClientboundPackets1_21.BUNDLE_DELIMITER, wrapper -> wrapper.user().get(BundleStateTracker.class).toggleBundling());
+        registerClientbound(ClientboundPackets1_21.BUNDLE_DELIMITER, wrapper -> {
+            final ProtocolStorables1_21_2 storables = wrapper.user().storables(this);
+            storables.bundleStateTracker().toggleBundling();
+        });
         registerServerbound(ServerboundPackets1_21_2.PONG, wrapper -> {
             final int id = wrapper.passthrough(Types.INT); // id
-            final PlayerPositionStorage playerPositionStorage = wrapper.user().get(PlayerPositionStorage.class);
+            final ProtocolStorables1_21_2 storables = wrapper.user().storables(this);
+            final PlayerPositionStorage playerPositionStorage = storables.playerPositionStorage();
             if (playerPositionStorage != null && playerPositionStorage.checkPong(id)) {
                 wrapper.cancel();
             }
@@ -217,48 +235,34 @@ public final class Protocol1_21To1_21_2 extends AbstractProtocol<ClientboundPack
     protected void onMappingDataLoaded() {
         EntityTypes1_21_2.initialize(this);
         ParticleType.Fillers.fill1_21_2(this);
-        VersionedTypes.V1_21_2.structuredData.filler(this).add(StructuredDataKey.CUSTOM_DATA, StructuredDataKey.MAX_STACK_SIZE, StructuredDataKey.MAX_DAMAGE,
-            StructuredDataKey.UNBREAKABLE1_20_5, StructuredDataKey.RARITY, StructuredDataKey.HIDE_TOOLTIP, StructuredDataKey.DAMAGE_RESISTANT1_21_2,
-            StructuredDataKey.CUSTOM_NAME, StructuredDataKey.LORE, StructuredDataKey.ENCHANTMENTS1_20_5, StructuredDataKey.CAN_PLACE_ON1_20_5,
-            StructuredDataKey.CAN_BREAK1_20_5, StructuredDataKey.CUSTOM_MODEL_DATA1_20_5, StructuredDataKey.HIDE_ADDITIONAL_TOOLTIP,
-            StructuredDataKey.REPAIR_COST, StructuredDataKey.CREATIVE_SLOT_LOCK, StructuredDataKey.ENCHANTMENT_GLINT_OVERRIDE,
-            StructuredDataKey.INTANGIBLE_PROJECTILE, StructuredDataKey.STORED_ENCHANTMENTS1_20_5, StructuredDataKey.DYED_COLOR1_20_5,
-            StructuredDataKey.MAP_COLOR, StructuredDataKey.MAP_ID, StructuredDataKey.MAP_DECORATIONS, StructuredDataKey.MAP_POST_PROCESSING,
-            StructuredDataKey.POTION_CONTENTS1_21_2, StructuredDataKey.SUSPICIOUS_STEW_EFFECTS, StructuredDataKey.WRITABLE_BOOK_CONTENT,
-            StructuredDataKey.WRITTEN_BOOK_CONTENT, StructuredDataKey.TRIM1_21_2, StructuredDataKey.DEBUG_STICK_STATE, StructuredDataKey.ENTITY_DATA1_20_5,
-            StructuredDataKey.BUCKET_ENTITY_DATA, StructuredDataKey.BLOCK_ENTITY_DATA1_20_5, StructuredDataKey.INSTRUMENT1_21_2,
-            StructuredDataKey.RECIPES, StructuredDataKey.LODESTONE_TRACKER, StructuredDataKey.FIREWORK_EXPLOSION, StructuredDataKey.FIREWORKS,
-            StructuredDataKey.PROFILE1_20_5, StructuredDataKey.NOTE_BLOCK_SOUND, StructuredDataKey.BANNER_PATTERNS, StructuredDataKey.BASE_COLOR,
-            StructuredDataKey.POT_DECORATIONS, StructuredDataKey.BLOCK_STATE, StructuredDataKey.BEES1_20_5, StructuredDataKey.LOCK1_21_2,
-            StructuredDataKey.CONTAINER_LOOT, StructuredDataKey.TOOL1_20_5, StructuredDataKey.ITEM_NAME, StructuredDataKey.OMINOUS_BOTTLE_AMPLIFIER,
-            StructuredDataKey.FOOD1_21_2, StructuredDataKey.JUKEBOX_PLAYABLE1_21, StructuredDataKey.ATTRIBUTE_MODIFIERS1_21,
-            StructuredDataKey.REPAIRABLE, StructuredDataKey.ENCHANTABLE, StructuredDataKey.CONSUMABLE1_21_2,
-            StructuredDataKey.USE_COOLDOWN, StructuredDataKey.DAMAGE, StructuredDataKey.EQUIPPABLE1_21_2, StructuredDataKey.ITEM_MODEL,
-            StructuredDataKey.GLIDER, StructuredDataKey.TOOLTIP_STYLE, StructuredDataKey.DEATH_PROTECTION);
+        VersionedTypes.V1_21_2.structuredData.fill(this);
         super.onMappingDataLoaded();
     }
 
     @Override
     public void init(final UserConnection connection) {
         addEntityTracker(connection, new EntityTracker1_21_2(connection));
-        connection.put(new BundleStateTracker());
-        connection.put(new GroundFlagTracker());
-        connection.put(new TeleportAckCancelStorage());
+        final ProtocolStorables1_21_2 storables = connection.storables(this);
         if (connection.getProtocolInfo().protocolVersion().newerThanOrEqualTo(ProtocolVersion.v1_21_9)) {
-            connection.put(new LastExplosionPowerStorage());
+            storables.setLastExplosionPowerStorage(new LastExplosionPowerStorage());
         }
 
         final ProtocolVersion protocolVersion = connection.getProtocolInfo().protocolVersion();
         if (protocolVersion.olderThan(ProtocolVersion.v1_21_4)) { // Only needed for 1.21.2/1.21.3
-            connection.put(new PlayerPositionStorage());
+            storables.setPlayerPositionStorage(new PlayerPositionStorage());
         }
 
         // <= 1.21.1 clients allowed loaded chunks to get replaced with new data without unloading them first.
         // 1.21.2 introduced a graphical bug where it doesn't properly render the new data unless the chunk is unloaded beforehand.
         // 1.21.4 fixed this bug, so the workaround is no longer needed.
         if (protocolVersion.equals(ProtocolVersion.v1_21_2)) {
-            connection.put(new ChunkLoadTracker());
+            storables.setChunkLoadTracker(new ChunkLoadTracker());
         }
+    }
+
+    @Override
+    public ProtocolStorables1_21_2 createStorables() {
+        return new ProtocolStorables1_21_2();
     }
 
     @Override

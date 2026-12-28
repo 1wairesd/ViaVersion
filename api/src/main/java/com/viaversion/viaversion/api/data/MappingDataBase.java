@@ -22,6 +22,7 @@
  */
 package com.viaversion.viaversion.api.data;
 
+import com.viaversion.nbt.tag.ByteArrayTag;
 import com.viaversion.nbt.tag.CompoundTag;
 import com.viaversion.nbt.tag.IntArrayTag;
 import com.viaversion.nbt.tag.ListTag;
@@ -61,6 +62,9 @@ public class MappingDataBase implements MappingData {
     protected Mappings statisticsMappings;
     protected Mappings enchantmentMappings;
     protected Mappings paintingMappings;
+    protected Mappings fluidMappings;
+    protected Mappings mobEffectMappings;
+    protected Mappings potionMappings;
     protected Mappings menuMappings;
     protected Map<RegistryType, List<TagData>> tags;
     /**
@@ -86,6 +90,9 @@ public class MappingDataBase implements MappingData {
         menuMappings = loadMappings(data, "menus");
         enchantmentMappings = loadMappings(data, "enchantments");
         paintingMappings = loadMappings(data, "paintings");
+        fluidMappings = loadMappings(data, "fluids");
+        mobEffectMappings = loadMappings(data, "mob_effects");
+        potionMappings = loadMappings(data, "potions");
 
         final CompoundTag unmappedIdentifierData = readUnmappedIdentifiersFile("identifiers-" + unmappedVersion + ".nbt");
         final CompoundTag mappedIdentifierData = readMappedIdentifiersFile("identifiers-" + mappedVersion + ".nbt");
@@ -198,8 +205,14 @@ public class MappingDataBase implements MappingData {
 
         final List<TagData> tagsList = new ArrayList<>(tags.size());
         for (final Map.Entry<String, Tag> entry : tag.entrySet()) {
-            final IntArrayTag entries = (IntArrayTag) entry.getValue();
-            tagsList.add(new TagData(entry.getKey(), entries.getValue()));
+            final int[] entries;
+            if (entry.getValue() instanceof final ByteArrayTag rangesTag) {
+                entries = IdRanges.decodeAsList(rangesTag).toIntArray();
+            } else {
+                // Old format / if the values need to be sorted
+                entries = ((IntArrayTag) entry.getValue()).getValue();
+            }
+            tagsList.add(new TagData(entry.getKey(), entries));
         }
 
         this.tags.put(type, tagsList);
@@ -347,6 +360,21 @@ public class MappingDataBase implements MappingData {
     @Override
     public @Nullable Mappings getPaintingMappings() {
         return paintingMappings;
+    }
+
+    @Override
+    public @Nullable Mappings getFluidMappings() {
+        return fluidMappings;
+    }
+
+    @Override
+    public @Nullable Mappings getMobEffectMappings() {
+        return mobEffectMappings;
+    }
+
+    @Override
+    public @Nullable Mappings getPotionMappings() {
+        return potionMappings;
     }
 
     @Override

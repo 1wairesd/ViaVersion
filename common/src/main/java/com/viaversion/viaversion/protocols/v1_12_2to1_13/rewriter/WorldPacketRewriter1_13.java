@@ -18,6 +18,7 @@
 package com.viaversion.viaversion.protocols.v1_12_2to1_13.rewriter;
 
 import com.viaversion.nbt.tag.CompoundTag;
+import com.viaversion.nbt.tag.NumberTag;
 import com.viaversion.nbt.tag.StringTag;
 import com.viaversion.viaversion.api.Via;
 import com.viaversion.viaversion.api.connection.UserConnection;
@@ -37,6 +38,7 @@ import com.viaversion.viaversion.api.type.types.chunk.ChunkType1_9_3;
 import com.viaversion.viaversion.protocols.v1_12_2to1_13.Protocol1_12_2To1_13;
 import com.viaversion.viaversion.protocols.v1_12_2to1_13.blockconnections.ConnectionData;
 import com.viaversion.viaversion.protocols.v1_12_2to1_13.blockconnections.ConnectionHandler;
+import com.viaversion.viaversion.protocols.v1_12_2to1_13.blockconnections.providers.UserBlockData;
 import com.viaversion.viaversion.protocols.v1_12_2to1_13.data.NamedSoundMappings1_13;
 import com.viaversion.viaversion.protocols.v1_12_2to1_13.data.ParticleIdMappings1_13;
 import com.viaversion.viaversion.protocols.v1_12_2to1_13.packet.ClientboundPackets1_13;
@@ -44,6 +46,7 @@ import com.viaversion.viaversion.protocols.v1_12_2to1_13.packet.ServerboundPacke
 import com.viaversion.viaversion.protocols.v1_12_2to1_13.provider.BlockEntityProvider;
 import com.viaversion.viaversion.protocols.v1_12_2to1_13.provider.PaintingProvider;
 import com.viaversion.viaversion.protocols.v1_12_2to1_13.storage.BlockStorage;
+import com.viaversion.viaversion.protocols.v1_12_2to1_13.storage.ProtocolStorables1_13;
 import com.viaversion.viaversion.protocols.v1_12to1_12_1.packet.ClientboundPackets1_12_1;
 import com.viaversion.viaversion.util.IdAndData;
 import com.viaversion.viaversion.util.Key;
@@ -113,7 +116,8 @@ public class WorldPacketRewriter1_13 {
                     int newId = provider.transform(wrapper.user(), position, tag, true);
 
                     if (newId != -1) {
-                        BlockStorage storage = wrapper.user().get(BlockStorage.class);
+                        final ProtocolStorables1_13 storables = wrapper.user().storables(protocol);
+                        final BlockStorage storage = storables.blockStorage();
                         BlockStorage.ReplacementData replacementData = storage.get(position);
                         if (replacementData != null) {
                             replacementData.setReplacement(newId);
@@ -187,7 +191,8 @@ public class WorldPacketRewriter1_13 {
                         ConnectionData.updateBlockStorage(userConnection, position.x(), position.y(), position.z(), newId);
                     }
 
-                    wrapper.set(Types.VAR_INT, 0, checkStorage(wrapper.user(), position, newId));
+                    ProtocolStorables1_13 storables = userConnection.storables(protocol);
+                    wrapper.set(Types.VAR_INT, 0, checkStorage(storables.blockStorage(), position, newId));
 
                     if (Via.getConfig().isServersideBlockConnections()) {
                         // Workaround for packet order issue
@@ -210,6 +215,8 @@ public class WorldPacketRewriter1_13 {
                     int chunkZ = wrapper.get(Types.INT, 1);
                     UserConnection userConnection = wrapper.user();
                     BlockChangeRecord[] records = wrapper.get(Types.BLOCK_CHANGE_ARRAY, 0);
+                    ProtocolStorables1_13 storables = userConnection.storables(protocol);
+                    BlockStorage storage = storables.blockStorage();
                     // Convert ids
                     for (BlockChangeRecord record : records) {
                         int newBlock = toNewId(record.getBlockId());
@@ -218,24 +225,25 @@ public class WorldPacketRewriter1_13 {
                             record.getY(),
                             record.getSectionZ() + (chunkZ << 4));
 
-                        record.setBlockId(checkStorage(wrapper.user(), position, newBlock));
+                        record.setBlockId(checkStorage(storage, position, newBlock));
                         if (Via.getConfig().isServersideBlockConnections()) {
                             ConnectionData.updateBlockStorage(userConnection, position.x(), position.y(), position.z(), newBlock);
                         }
                     }
 
                     if (Via.getConfig().isServersideBlockConnections()) {
+                        UserBlockData userBlockData = ConnectionData.blockConnectionProvider.forUser(userConnection);
                         for (BlockChangeRecord record : records) {
                             int blockState = record.getBlockId();
 
                             BlockPosition position = new BlockPosition(
-                                record.getSectionX() + (chunkX * 16),
+                                record.getSectionX() + (chunkX << 4),
                                 record.getY(),
-                                record.getSectionZ() + (chunkZ * 16));
+                                record.getSectionZ() + (chunkZ << 4));
 
                             ConnectionHandler handler = ConnectionData.getConnectionHandler(blockState);
                             if (handler != null) {
-                                blockState = handler.connect(userConnection, position, blockState);
+                                blockState = handler.connect(userConnection, userBlockData, position, blockState);
                                 record.setBlockId(blockState);
                                 ConnectionData.updateBlockStorage(userConnection, position.x(), position.y(), position.z(), blockState);
                             }
@@ -307,7 +315,8 @@ public class WorldPacketRewriter1_13 {
                     int x = wrapper.passthrough(Types.INT);
                     int z = wrapper.passthrough(Types.INT);
 
-                    wrapper.user().get(BlockStorage.class).removeChunk(x, z);
+                    final ProtocolStorables1_13 storables = wrapper.user().storables(protocol);
+                    storables.blockStorage().removeChunk(x, z);
                     if (Via.getConfig().isServersideBlockConnections()) {
                         ConnectionData.blockConnectionProvider.unloadChunk(wrapper.user(), x, z);
                     }
@@ -315,7 +324,7 @@ public class WorldPacketRewriter1_13 {
             }
         });
 
-        protocol.registerClientbound(ClientboundPackets1_12_1.CUSTOM_SOUND, new PacketHandlers() {
+        protocol.replaceClientbound(ClientboundPackets1_12_1.CUSTOM_SOUND, new PacketHandlers() {
             @Override
             public void register() {
                 map(Types.STRING);
@@ -328,8 +337,9 @@ public class WorldPacketRewriter1_13 {
         });
 
         protocol.registerClientbound(ClientboundPackets1_12_1.LEVEL_CHUNK, wrapper -> {
-            ClientWorld clientWorld = wrapper.user().getClientWorld(Protocol1_12_2To1_13.class);
-            BlockStorage storage = wrapper.user().get(BlockStorage.class);
+            final ProtocolStorables1_13 storables = wrapper.user().storables(protocol);
+            ClientWorld clientWorld = storables.clientWorld();
+            BlockStorage storage = storables.blockStorage();
 
             ChunkType1_9_3 type = ChunkType1_9_3.forEnvironment(clientWorld.getEnvironment());
             ChunkType1_13 type1_13 = ChunkType1_13.forEnvironment(clientWorld.getEnvironment());
@@ -347,60 +357,17 @@ public class WorldPacketRewriter1_13 {
                     blocks.setIdByIndex(p, newId);
                 }
 
-                storage:
-                {
-                    if (chunk.isFullChunk()) {
-                        boolean willSave = false;
-                        for (int p = 0; p < blocks.size(); p++) {
-                            if (storage.isWelcome(blocks.idByIndex(p))) {
-                                willSave = true;
-                                break;
-                            }
-                        }
-                        if (!willSave) break storage;
-                    }
-                    for (int idx = 0; idx < ChunkSection.SIZE; idx++) {
-                        int id = blocks.idAt(idx);
-                        BlockPosition position = new BlockPosition(ChunkSection.xFromIndex(idx) + (chunk.getX() << 4), ChunkSection.yFromIndex(idx) + (s << 4), ChunkSection.zFromIndex(idx) + (chunk.getZ() << 4));
-                        if (storage.isWelcome(id)) {
-                            storage.store(position, id);
-                        } else if (!chunk.isFullChunk()) { // Update
-                            storage.remove(position);
-                        }
-                    }
+                if (!chunk.isFullChunk()) { // Update, remove all previously stored blocks of the now replaced section
+                    storage.removeSection(chunk.getX(), s, chunk.getZ());
                 }
 
-                save_connections:
-                {
-                    if (!Via.getConfig().isServersideBlockConnections() || !ConnectionData.needStoreBlocks()) {
-                        break save_connections;
-                    }
-
-                    if (!chunk.isFullChunk()) { // Update
-                        ConnectionData.blockConnectionProvider.unloadChunkSection(wrapper.user(), chunk.getX(), s, chunk.getZ());
-                    }
-
-                    boolean willSave = false;
-                    for (int p = 0; p < blocks.size(); p++) {
-                        if (ConnectionData.isWelcome(blocks.idByIndex(p))) {
-                            willSave = true;
-                            break;
-                        }
-                    }
-                    if (!willSave) {
-                        break save_connections;
-                    }
-
-                    for (int idx = 0; idx < ChunkSection.SIZE; idx++) {
-                        int id = blocks.idAt(idx);
-                        if (ConnectionData.isWelcome(id)) {
-                            int globalX = ChunkSection.xFromIndex(idx) + (chunk.getX() << 4);
-                            int globalY = ChunkSection.yFromIndex(idx) + (s << 4);
-                            int globalZ = ChunkSection.zFromIndex(idx) + (chunk.getZ() << 4);
-                            ConnectionData.blockConnectionProvider.storeBlock(wrapper.user(), globalX, globalY, globalZ, id);
-                        }
-                    }
-                }
+                final int xOff = chunk.getX() << 4;
+                final int yOff = s << 4;
+                final int zOff = chunk.getZ() << 4;
+                blocks.forEachMatchingCoordinate(BlockStorage::isWelcome, idx -> storage.store(
+                    new BlockPosition(xOff + ChunkSection.xFromIndex(idx), yOff + ChunkSection.yFromIndex(idx), zOff + ChunkSection.zFromIndex(idx)),
+                    blocks.idAt(idx)
+                ));
             }
 
             // Rewrite biome id 255 to plains
@@ -448,12 +415,15 @@ public class WorldPacketRewriter1_13 {
                     final String id = Key.namespaced(idTag.getValue());
                     if (id.equals("minecraft:noteblock") || id.equals("minecraft:flower_pot")) {
                         iterator.remove();
+                    } else if (id.equals("minecraft:chest") && isTrappedChest(chunk, tag)) {
+                        idTag.setValue("minecraft:trapped_chest");
                     }
                 }
             }
 
             if (Via.getConfig().isServersideBlockConnections()) {
                 ConnectionData.connectBlocks(wrapper.user(), chunk);
+                ConnectionData.storeBlocks(wrapper.user(), chunk);
                 // Workaround for packet order issue
                 wrapper.send(Protocol1_12_2To1_13.class);
                 wrapper.cancel();
@@ -587,6 +557,25 @@ public class WorldPacketRewriter1_13 {
 
     }
 
+    // Before 1.13 both chest types used the same block entity id.
+    private static boolean isTrappedChest(final Chunk chunk, final CompoundTag tag) {
+        final NumberTag x = tag.getNumberTag("x");
+        final NumberTag y = tag.getNumberTag("y");
+        final NumberTag z = tag.getNumberTag("z");
+        if (x == null || y == null || z == null || (x.asInt() >> 4) != chunk.getX() || (z.asInt() >> 4) != chunk.getZ()) {
+            return false;
+        }
+
+        final int sectionIndex = y.asInt() >>> 4;
+        if (sectionIndex >= chunk.getSections().length || chunk.getSections()[sectionIndex] == null) {
+            return false;
+        }
+
+        final DataPalette blocks = chunk.getSections()[sectionIndex].palette(PaletteType.BLOCKS);
+        final int state = blocks.idAt(x.asInt() & 15, y.asInt() & 15, z.asInt() & 15);
+        return state >= 5579 && state <= 5602; // 1.13 trapped chest states
+    }
+
     private static float redstoneDustColor(float speed, float offset, boolean red) {
         // Vanilla 1.12 substitutes red when the raw red value is zero
         float color = speed * offset;
@@ -637,11 +626,9 @@ public class WorldPacketRewriter1_13 {
         return 0;
     }
 
-    private static int checkStorage(UserConnection user, BlockPosition position, int newId) {
-        BlockStorage storage = user.get(BlockStorage.class);
-        if (storage.contains(position)) {
-            BlockStorage.ReplacementData data = storage.get(position);
-
+    private static int checkStorage(BlockStorage storage, BlockPosition position, int newId) {
+        BlockStorage.ReplacementData data = storage.get(position);
+        if (data != null) {
             if (data.getOriginal() == newId) {
                 if (data.getReplacement() != -1) {
                     return data.getReplacement();
@@ -649,10 +636,10 @@ public class WorldPacketRewriter1_13 {
             } else {
                 storage.remove(position);
                 // Check if the new id has to be stored
-                if (storage.isWelcome(newId))
+                if (BlockStorage.isWelcome(newId))
                     storage.store(position, newId);
             }
-        } else if (storage.isWelcome(newId))
+        } else if (BlockStorage.isWelcome(newId))
             storage.store(position, newId);
         return newId;
     }

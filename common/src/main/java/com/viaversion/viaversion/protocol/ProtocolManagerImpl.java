@@ -91,6 +91,9 @@ import com.viaversion.viaversion.protocols.v1_9_1to1_9_3.Protocol1_9_1To1_9_3;
 import com.viaversion.viaversion.protocols.v1_9_3to1_10.Protocol1_9_3To1_10;
 import com.viaversion.viaversion.protocols.v1_9to1_9_1.Protocol1_9To1_9_1;
 import com.viaversion.viaversion.protocols.v26_1to26_2.Protocol26_1To26_2;
+import com.viaversion.viaversion.protocols.v26_2to26_3.Protocol26_2To26_3;
+import com.viaversion.viaversion.protocols.v26_3to26_4.Protocol26_3To26_4;
+import com.viaversion.viaversion.protocols.v26_4to26_4_1.Protocol26_4To26_4_1;
 import com.viaversion.viaversion.util.MathUtil;
 import com.viaversion.viaversion.util.Pair;
 import io.netty.buffer.ByteBuf;
@@ -121,7 +124,8 @@ import java.util.logging.Level;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 public class ProtocolManagerImpl implements ProtocolManager {
-    private static final Protocol BASE_PROTOCOL = new InitialBaseProtocol();
+    public static final AtomicInteger PROTOCOL_INDEX = new AtomicInteger();
+    private static final InitialBaseProtocol BASE_PROTOCOL = new InitialBaseProtocol();
 
     // Input Version -> Output Version & Protocol (Allows fast lookup)
     private final Object2ObjectMap<ProtocolVersion, Object2ObjectMap<ProtocolVersion, Protocol>> registryMap = new Object2ObjectOpenHashMap<>(32);
@@ -134,7 +138,7 @@ public class ProtocolManagerImpl implements ProtocolManager {
     private final ReadWriteLock mappingLoaderLock = new ReentrantReadWriteLock();
     private Map<Class<? extends Protocol>, CompletableFuture<Void>> mappingLoaderFutures = new Reference2ObjectOpenHashMap<>();
     private ExecutorService mappingLoaderExecutor;
-    private boolean mappingsLoaded;
+    private volatile boolean mappingsLoaded;
 
     private ServerProtocolVersion serverProtocolVersion = new ServerProtocolVersionSingleton(ProtocolVersion.unknown);
     private int maxPathDeltaIncrease; // Only allow lowering path entries by default
@@ -221,6 +225,9 @@ public class ProtocolManagerImpl implements ProtocolManager {
 
         registerProtocol(new Protocol1_21_11To26_1(), ProtocolVersion.v26_1, ProtocolVersion.v1_21_11);
         registerProtocol(new Protocol26_1To26_2(), ProtocolVersion.v26_2, ProtocolVersion.v26_1);
+        registerProtocol(new Protocol26_2To26_3(), ProtocolVersion.v26_3, ProtocolVersion.v26_2);
+        registerProtocol(new Protocol26_3To26_4(), ProtocolVersion.v26_4, ProtocolVersion.v26_3);
+        registerProtocol(new Protocol26_4To26_4_1(), ProtocolVersion.v26_4_1, ProtocolVersion.v26_4);
     }
 
     @Override
@@ -230,7 +237,7 @@ public class ProtocolManagerImpl implements ProtocolManager {
 
     @Override
     public void registerProtocol(Protocol protocol, List<ProtocolVersion> supportedClientVersion, ProtocolVersion serverVersion) {
-        // Set the server version on AbstractProtocol instances before initialization
+        // Set the server version and index on AbstractProtocol instances before initialization
         if (protocol instanceof AbstractProtocol<?, ?, ?, ?> abstractProtocol) {
             abstractProtocol.setServerVersion(serverVersion);
             abstractProtocol.setClientVersion(supportedClientVersion.stream().max(ProtocolVersion::compareTo).orElseThrow());
@@ -326,7 +333,9 @@ public class ProtocolManagerImpl implements ProtocolManager {
         List<ProtocolPathEntry> path = calculateProtocolPath(clientVersion, serverVersion);
         if (path == null) {
             // Also cache that there is no path
-            pathCache.put(protocolKey, List.of());
+            if (clientVersion.isKnown() && serverVersion.isKnown()) {
+                pathCache.put(protocolKey, List.of());
+            }
             return null;
         }
 
@@ -511,7 +520,12 @@ public class ProtocolManagerImpl implements ProtocolManager {
 
     @Override
     public boolean checkForMappingCompletion(final boolean propagateErrors) {
-        mappingLoaderLock.readLock().lock();
+        if (mappingsLoaded) {
+            return false;
+        }
+
+        // Shutting down discards the futures that getMappingLoaderFuture reads
+        mappingLoaderLock.writeLock().lock();
         try {
             if (mappingsLoaded) {
                 return false;
@@ -530,7 +544,7 @@ public class ProtocolManagerImpl implements ProtocolManager {
             shutdownLoaderExecutor();
             return true;
         } finally {
-            mappingLoaderLock.readLock().unlock();
+            mappingLoaderLock.writeLock().unlock();
         }
     }
 
@@ -584,6 +598,11 @@ public class ProtocolManagerImpl implements ProtocolManager {
     @Override
     public boolean hasLoadedMappings() {
         return mappingsLoaded;
+    }
+
+    @Override
+    public int registeredProtocolCount() {
+        return PROTOCOL_INDEX.get();
     }
 
     public void shutdownLoaderExecutor() {

@@ -19,6 +19,7 @@ package com.viaversion.viaversion.connection;
 
 import com.viaversion.viaversion.api.Via;
 import com.viaversion.viaversion.api.connection.ProtocolInfo;
+import com.viaversion.viaversion.api.connection.ProtocolStorables;
 import com.viaversion.viaversion.api.connection.StorableObject;
 import com.viaversion.viaversion.api.connection.UserConnection;
 import com.viaversion.viaversion.api.data.entity.EntityTracker;
@@ -30,48 +31,60 @@ import com.viaversion.viaversion.api.protocol.packet.Direction;
 import com.viaversion.viaversion.api.protocol.packet.PacketTracker;
 import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
 import com.viaversion.viaversion.api.type.Types;
-import com.viaversion.viaversion.api.type.types.VarIntType;
 import com.viaversion.viaversion.exception.CancelException;
 import com.viaversion.viaversion.exception.InformativeException;
 import com.viaversion.viaversion.protocol.packet.PacketWrapperImpl;
 import com.viaversion.viaversion.util.ChatColorUtil;
-import com.viaversion.viaversion.util.PipelineUtil;
+import com.viaversion.viaversion.util.NestingLimiter;
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufAllocator;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
+import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
-import io.netty.channel.ChannelPipeline;
+import io.netty.channel.ChannelInboundHandler;
 import io.netty.handler.codec.CodecException;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongSet;
-import it.unimi.dsi.fastutil.objects.Reference2ObjectOpenHashMap;
+import java.nio.channels.ClosedChannelException;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
+import java.util.List;
 import java.util.Map;
 import java.util.SplittableRandom;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
+import java.util.logging.Level;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 public class UserConnectionImpl implements UserConnection {
     private static final int PASSTHROUGH_DATA_BYTES = Long.BYTES + 2;
+    private static final int MAX_SERVERBOUND_NESTING_DEPTH = 128;
     private static final AtomicLong IDS = new AtomicLong();
     private final long id = IDS.incrementAndGet();
     private final SplittableRandom random = new SplittableRandom();
-    private final Map<Class<?>, StorableObject> storedObjects = new ConcurrentHashMap<>();
-    private final Map<Class<? extends Protocol>, EntityTracker> entityTrackers = new Reference2ObjectOpenHashMap<>();
-    private final Map<Class<? extends Protocol>, ItemHasher> itemHashers = new Reference2ObjectOpenHashMap<>();
-    private final Map<Class<? extends Protocol>, ClientWorld> clientWorlds = new Reference2ObjectOpenHashMap<>();
+    private final Map<Class<?>, StorableObject> storedObjects = new ConcurrentHashMap<>(8);
+    private final ProtocolStorables[] protocolStorables = new ProtocolStorables[Via.getManager().getProtocolManager().registeredProtocolCount()];
     private final PacketTracker packetTracker = new PacketTracker(this);
-    private final LongSet passthroughTokens = new LongOpenHashSet();
+    private final LongSet passthroughTokens = new LongOpenHashSet(4);
     private final ProtocolInfo protocolInfo = new ProtocolInfoImpl();
     private final Channel channel;
     private final boolean clientSide;
     private boolean active = true;
     private boolean pendingDisconnect;
+    /**
+     * Whether a packet is currently being transformed, only set and used on the event loop.
+     */
+    private boolean transforming;
+    /**
+     * Whether packets written while transforming still need to be flushed.
+     */
+    private boolean pendingFlush;
 
     /**
-     * Creates an UserConnection. When it's a client-side connection, some method behaviors are modified.
+     * Creates a UserConnection. When it's a client-side connection, some method behaviors are modified.
      *
      * @param channel    netty channel.
      * @param clientSide true if it's a client-side connection
@@ -117,37 +130,90 @@ public class UserConnectionImpl implements UserConnection {
 
     @Override
     public Collection<EntityTracker> getEntityTrackers() {
-        return entityTrackers.values();
+        final List<EntityTracker> trackers = new ArrayList<>();
+        for (final ProtocolStorables storable : protocolStorables) {
+            if (storable != null && storable.entityTracker() != null) {
+                trackers.add(storable.entityTracker());
+            }
+        }
+        return trackers;
     }
 
     @Override
     public @Nullable <T extends EntityTracker> T getEntityTracker(Class<? extends Protocol> protocolClass) {
-        return (T) entityTrackers.get(protocolClass);
+        final ProtocolStorables storables = storablesByClassIfPresent(protocolClass);
+        return storables != null ? (T) storables.entityTracker() : null;
     }
 
     @Override
     public void addEntityTracker(Class<? extends Protocol> protocolClass, EntityTracker tracker) {
-        entityTrackers.putIfAbsent(protocolClass, tracker);
+        storables(protocolClass).setEntityTracker(tracker);
     }
 
     @Override
     public void addItemHasher(final Class<? extends Protocol> protocolClass, final ItemHasher itemHasher) {
-        itemHashers.putIfAbsent(protocolClass, itemHasher);
+        storables(protocolClass).setItemHasher(itemHasher);
     }
 
     @Override
     public @Nullable <T extends ItemHasher> T getItemHasher(Class<? extends Protocol> protocolClass) {
-        return (T) itemHashers.get(protocolClass);
+        final ProtocolStorables storables = storablesByClassIfPresent(protocolClass);
+        return storables != null ? (T) storables.itemHasher() : null;
     }
 
     @Override
     public @Nullable <T extends ClientWorld> T getClientWorld(final Class<? extends Protocol> protocolClass) {
-        return (T) clientWorlds.get(protocolClass);
+        final ProtocolStorables storables = storablesByClassIfPresent(protocolClass);
+        return storables != null ? (T) storables.clientWorld() : null;
     }
 
     @Override
     public void addClientWorld(final Class<? extends Protocol> protocolClass, final ClientWorld clientWorld) {
-        clientWorlds.putIfAbsent(protocolClass, clientWorld);
+        storables(protocolClass).setClientWorld(clientWorld);
+    }
+
+    private @Nullable ProtocolStorables storablesByClassIfPresent(final Class<? extends Protocol> protocolClass) {
+        final int index = protocolIndex(protocolClass);
+        return index >= 0 && index < protocolStorables.length ? protocolStorables[index] : null;
+    }
+
+    private static int protocolIndex(final Class<? extends Protocol> protocolClass) {
+        final Protocol<?, ?, ?, ?> protocol = Via.getManager().getProtocolManager().getProtocol(protocolClass);
+        return protocol != null ? protocol.index() : -1;
+    }
+
+    @Override
+    public @Nullable <T extends EntityTracker> T getEntityTracker(final Protocol<?, ?, ?, ?> protocol) {
+        final ProtocolStorables storables = storablesIfPresent(protocol);
+        //noinspection unchecked
+        return storables != null ? (T) storables.entityTracker() : null;
+    }
+
+    @Override
+    public @Nullable <T extends ItemHasher> T getItemHasher(final Protocol<?, ?, ?, ?> protocol) {
+        final ProtocolStorables storables = storablesIfPresent(protocol);
+        //noinspection unchecked
+        return storables != null ? (T) storables.itemHasher() : null;
+    }
+
+    @Override
+    public <T extends ProtocolStorables> T storables(final Protocol<?, ?, ?, ?> protocol) {
+        T storables = storablesIfPresent(protocol);
+        if (storables == null) {
+            //noinspection unchecked
+            storables = (T) protocol.createStorables();
+            protocolStorables[protocol.index()] = storables;
+        }
+        return storables;
+    }
+
+    public <T extends ProtocolStorables> T storablesIfPresent(final Protocol<?, ?, ?, ?> protocol) {
+        final int index = protocol.index();
+        if (index == -1) {
+            throw new IllegalArgumentException("Provided protocol does not have a valid index: " + index);
+        }
+        //noinspection unchecked
+        return (T) protocolStorables[index];
     }
 
     @Override
@@ -156,9 +222,7 @@ public class UserConnectionImpl implements UserConnection {
             object.onRemove();
         }
         storedObjects.clear();
-        entityTrackers.clear();
-        itemHashers.clear();
-        clientWorlds.clear();
+        Arrays.fill(protocolStorables, null);
     }
 
     @Override
@@ -173,10 +237,10 @@ public class UserConnectionImpl implements UserConnection {
 
     private void sendRawPacket(final ByteBuf packet, final boolean currentThread) {
         if (currentThread) {
-            sendRawPacketNow(packet);
+            sendRawPacketFuture(packet);
         } else {
             try {
-                channel.eventLoop().execute(() -> sendRawPacketNow(packet));
+                channel.eventLoop().execute(() -> sendRawPacketFuture(packet));
             } catch (Throwable e) {
                 packet.release(); // Couldn't schedule
                 e.printStackTrace();
@@ -184,26 +248,36 @@ public class UserConnectionImpl implements UserConnection {
         }
     }
 
-    private void sendRawPacketNow(final ByteBuf buf) {
-        final ChannelPipeline pipeline = getChannel().pipeline();
+    @Override
+    public ChannelFuture sendRawPacketFuture(final ByteBuf packet) {
         final ViaInjector injector = Via.getManager().getInjector();
+        final ChannelHandlerContext context = channel.pipeline().context(clientSide ? injector.getDecoderName() : injector.getEncoderName());
+        if (context == null) {
+            // Handlers are removed once the channel is closed
+            packet.release();
+            return channel.newFailedFuture(new ClosedChannelException());
+        }
+
         if (clientSide) {
-            // We'll just assume that Via decoder isn't wrapping the original decoder
-            pipeline.context(injector.getDecoderName()).fireChannelRead(buf);
+            // Assume that decoder isn't wrapping
+            context.fireChannelRead(packet);
+            return channel.newSucceededFuture();
         } else {
-            pipeline.context(injector.getEncoderName()).writeAndFlush(buf);
+            return write(context, packet);
         }
     }
 
-    @Override
-    public ChannelFuture sendRawPacketFuture(final ByteBuf packet) {
-        if (clientSide) {
-            // Assume that decoder isn't wrapping
-            getChannel().pipeline().context(Via.getManager().getInjector().getDecoderName()).fireChannelRead(packet);
-            return getChannel().newSucceededFuture();
-        } else {
-            return channel.pipeline().context(Via.getManager().getInjector().getEncoderName()).writeAndFlush(packet);
+    private ChannelFuture write(final ChannelHandlerContext context, final ByteBuf packet) {
+        if (transforming && inEventLoop()) {
+            // Flushed once after transforming the current packet
+            pendingFlush = true;
+            return context.write(packet);
         }
+        return context.writeAndFlush(packet);
+    }
+
+    private boolean inEventLoop() {
+        return channel != null && channel.eventLoop().inEventLoop();
     }
 
     @Override
@@ -251,10 +325,6 @@ public class UserConnectionImpl implements UserConnection {
         final int initialCapacity = active ? packet.readableBytes() + PASSTHROUGH_DATA_BYTES : packet.readableBytes();
         final ByteBuf buf = packet.alloc().buffer(initialCapacity);
         try {
-            // We'll use passing through because there are some encoder wrappers
-            ChannelHandlerContext context = PipelineUtil
-                .getPreviousContext(Via.getManager().getInjector().getDecoderName(), channel.pipeline());
-
             if (shouldTransformPacket()) {
                 // Bypass serverbound packet decoder transforming
                 Types.VAR_INT.writePrimitive(buf, PacketWrapper.PASSTHROUGH_ID);
@@ -262,36 +332,55 @@ public class UserConnectionImpl implements UserConnection {
             }
 
             buf.writeBytes(packet);
-            if (currentThread) {
-                fireChannelRead(context, buf);
-            } else {
-                try {
-                    channel.eventLoop().execute(() -> fireChannelRead(context, buf));
-                } catch (Throwable t) {
-                    // Couldn't schedule
-                    buf.release();
-                    throw t;
-                }
-            }
+        } catch (Throwable t) {
+            buf.release();
+            throw t;
         } finally {
             packet.release();
         }
+
+        if (currentThread && channel.eventLoop().inEventLoop()) {
+            fireChannelRead(buf);
+        } else {
+            try {
+                channel.eventLoop().execute(() -> fireChannelRead(buf));
+            } catch (Throwable t) {
+                // Couldn't schedule
+                buf.release();
+                throw t;
+            }
+        }
     }
 
-    private void fireChannelRead(@Nullable final ChannelHandlerContext context, final ByteBuf buf) {
-        if (context != null) {
-            context.fireChannelRead(buf);
-        } else {
-            channel.pipeline().fireChannelRead(buf);
+    private void fireChannelRead(final ByteBuf buf) {
+        final ChannelHandlerContext context = channel.pipeline().context(Via.getManager().getInjector().getDecoderName());
+        if (context == null) {
+            buf.release();
+            return;
+        }
+
+        // Directly invoke the decoder, copied from Netty's fireChannelRead of the previous handler
+        final ChannelHandler handler = context.handler();
+        try {
+            ((ChannelInboundHandler) handler).channelRead(context, buf);
+        } catch (Throwable t) {
+            try {
+                handler.exceptionCaught(context, t);
+            } catch (Throwable e) {
+                if (e != t) {
+                    e.addSuppressed(t);
+                }
+                Via.getPlatform().getLogger().log(Level.WARNING, "Exception thrown by exceptionCaught of " + handler, e);
+            }
         }
     }
 
     private void sendRawPacketToServerClientSide(final ByteBuf packet, final boolean currentThread) {
         if (currentThread) {
-            writeAndFlush(packet);
+            writeToServer(packet);
         } else {
             try {
-                getChannel().eventLoop().execute(() -> writeAndFlush(packet));
+                channel.eventLoop().execute(() -> writeToServer(packet));
             } catch (Throwable e) {
                 e.printStackTrace();
                 packet.release(); // Couldn't schedule
@@ -299,8 +388,13 @@ public class UserConnectionImpl implements UserConnection {
         }
     }
 
-    private void writeAndFlush(final ByteBuf buf) {
-        getChannel().pipeline().context(Via.getManager().getInjector().getEncoderName()).writeAndFlush(buf);
+    private void writeToServer(final ByteBuf buf) {
+        final ChannelHandlerContext context = channel.pipeline().context(Via.getManager().getInjector().getEncoderName());
+        if (context == null) {
+            buf.release();
+            return;
+        }
+        write(context, buf);
     }
 
     @Override
@@ -328,24 +422,51 @@ public class UserConnectionImpl implements UserConnection {
     }
 
     @Override
-    public void transformClientbound(ByteBuf buf, Function<Throwable, CodecException> cancelSupplier) throws InformativeException, CodecException {
-        transform(buf, Direction.CLIENTBOUND, cancelSupplier);
+    public ByteBuf transformOutgoing(final ByteBufAllocator allocator, final ByteBuf buf, final Function<Throwable, CodecException> cancelSupplier) throws InformativeException, CodecException {
+        final Direction direction = clientSide ? Direction.SERVERBOUND : Direction.CLIENTBOUND;
+        if (!inEventLoop()) {
+            return transform(allocator, buf, direction, cancelSupplier);
+        }
+
+        final boolean wasTransforming = transforming;
+        transforming = true;
+        try {
+            return transform(allocator, buf, direction, cancelSupplier);
+        } finally {
+            transforming = wasTransforming;
+        }
     }
 
     @Override
-    public void transformServerbound(ByteBuf buf, Function<Throwable, CodecException> cancelSupplier) throws InformativeException, CodecException {
-        transform(buf, Direction.SERVERBOUND, cancelSupplier);
-    }
-
-    private void transform(ByteBuf buf, Direction direction, Function<Throwable, CodecException> cancelSupplier) throws InformativeException, CodecException {
-        if (!buf.isReadable()) {
-            return;
+    public ByteBuf transformIncoming(final ByteBufAllocator allocator, final ByteBuf buf, final Function<Throwable, CodecException> cancelSupplier) throws InformativeException, CodecException {
+        final Direction direction = clientSide ? Direction.CLIENTBOUND : Direction.SERVERBOUND;
+        if (transforming || !inEventLoop()) {
+            return transform(allocator, buf, direction, cancelSupplier);
         }
 
+        transforming = true;
+        pendingFlush = false; // May still be set from an outgoing packet, which is flushed by its caller
+        try {
+            return transform(allocator, buf, direction, cancelSupplier);
+        } finally {
+            transforming = false;
+            if (pendingFlush) {
+                channel.flush(); // Nothing else flushes packets written while handling an incoming one
+            }
+        }
+    }
+
+    private ByteBuf transform(ByteBufAllocator allocator, ByteBuf buf, Direction direction, Function<Throwable, CodecException> cancelSupplier) throws InformativeException, CodecException {
+        if (!buf.isReadable()) {
+            return buf.retain();
+        }
+
+        final int readerIndex = buf.readerIndex();
+        final int bytes = buf.readableBytes();
         final int id = Types.VAR_INT.readPrimitive(buf);
         if (id == PacketWrapper.PASSTHROUGH_ID && buf.readableBytes() >= Long.BYTES) {
             if (removePassthroughToken(buf.readLong())) {
-                return;
+                return buf.retain();
             }
 
             // Move reader back and treat it like a regular packet
@@ -354,46 +475,42 @@ public class UserConnectionImpl implements UserConnection {
 
         final int valuesReaderIndex = buf.readerIndex();
         final PacketWrapperImpl wrapper = new PacketWrapperImpl(id, buf, this);
+        final int previousMaxDepth = NestingLimiter.setMaxDepth(direction == Direction.SERVERBOUND ? MAX_SERVERBOUND_NESTING_DEPTH : -1);
         try {
             protocolInfo.getPipeline().transform(direction, protocolInfo.getState(direction), wrapper);
         } catch (final CancelException ex) {
+            wrapper.sendFollowUpPackets();
             throw cancelSupplier.apply(ex);
-        }
-
-        writeToBuffer(wrapper, buf, id, valuesReaderIndex);
-    }
-
-    private void writeToBuffer(final PacketWrapperImpl wrapper, final ByteBuf buf, final int originalId, final int originalReaderIndex) {
-        final int remainingBytes = buf.readableBytes();
-        if (buf.readerIndex() == originalReaderIndex && wrapper.areStoredPacketValuesEmpty()) {
-            if (wrapper.getId() == originalId) {
-                // No changes needed; just set the reader and writer indexes and we're done
-                buf.setIndex(0, originalReaderIndex + remainingBytes);
-                return;
-            }
-            if (VarIntType.varIntLength(wrapper.getId()) == VarIntType.varIntLength(originalId)) {
-                // If the var int encoded length is the same, simply replace the id at the head
-                buf.setIndex(0, 0);
-                Types.VAR_INT.writePrimitive(buf, wrapper.getId());
-                buf.writerIndex(originalReaderIndex + remainingBytes);
-                return;
-            }
-        }
-
-        // Instead of allocating a possible unnecessarily large buffer to write the wrapper contents to,
-        // only allocate the remaining bytes and write the rest to the original buf's head directly.
-        final ByteBuf remainingBuf = buf.alloc().buffer(remainingBytes, remainingBytes);
-        try {
-            // Copy before modifying the buffer
-            remainingBuf.writeBytes(buf, remainingBytes);
-
-            // Reset indexes, write wrapper contents, then the unread bytes
-            buf.setIndex(0, 0);
-            wrapper.writeProcessedValues(buf);
-            buf.writeBytes(remainingBuf);
         } finally {
-            remainingBuf.release();
+            NestingLimiter.setMaxDepth(previousMaxDepth);
         }
+
+        final ByteBuf output;
+        if (wrapper.getId() == id && buf.readerIndex() == valuesReaderIndex && wrapper.areStoredPacketValuesEmpty()) {
+            // No changes needed, pass on the original
+            output = buf.readerIndex(readerIndex).retain();
+        } else {
+            // Leave some room for packets that become *slightly* larger, so a few extra fields do not require reallocating and copying
+            output = allocator.buffer(bytes + 16);
+            try {
+                wrapper.writeToBuffer(output);
+            } catch (final Throwable t) {
+                output.release();
+                throw t;
+            }
+        }
+
+        if (wrapper.hasFollowUpPackets()) {
+            // The caller would only write the buffer after the follow-up packets, so send it here and cancel the original
+            if (direction == Direction.CLIENTBOUND) {
+                sendRawPacket(output);
+            } else {
+                sendRawPacketToServer(output);
+            }
+            wrapper.sendFollowUpPackets();
+            throw cancelSupplier.apply(null);
+        }
+        return output;
     }
 
     @Override

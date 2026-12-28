@@ -33,8 +33,8 @@ import com.viaversion.viaversion.api.minecraft.data.StructuredData;
 import com.viaversion.viaversion.api.minecraft.data.StructuredDataKey;
 import com.viaversion.viaversion.api.minecraft.item.Item;
 import com.viaversion.viaversion.api.minecraft.item.data.AdventureModePredicate;
-import com.viaversion.viaversion.api.minecraft.item.data.ArmorTrimMaterial;
-import com.viaversion.viaversion.api.minecraft.item.data.ArmorTrimPattern;
+import com.viaversion.viaversion.api.minecraft.item.data.trim.ArmorTrimMaterial1_20_5;
+import com.viaversion.viaversion.api.minecraft.item.data.trim.ArmorTrimPattern;
 import com.viaversion.viaversion.api.minecraft.item.data.AttributeModifiers1_20_5.AttributeModifier;
 import com.viaversion.viaversion.api.minecraft.item.data.BannerPattern;
 import com.viaversion.viaversion.api.minecraft.item.data.BannerPatternLayer;
@@ -69,6 +69,7 @@ import it.unimi.dsi.fastutil.objects.Reference2ObjectOpenHashMap;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Map;
+import java.util.StringJoiner;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 public final class StructuredDataConverter {
@@ -321,7 +322,7 @@ public final class StructuredDataConverter {
         });
         register(StructuredDataKey.LOCK1_20_5, (data, tag) -> getBlockEntityTag(tag).put("Lock", data));
         register(StructuredDataKey.NOTE_BLOCK_SOUND, (data, tag) -> getBlockEntityTag(tag, "player_head").putString("note_block_sound", data.original()));
-        register(StructuredDataKey.POT_DECORATIONS, (data, tag) -> {
+        register(StructuredDataKey.POT_DECORATIONS1_20_5, (data, tag) -> {
             IntArrayTag originalSherds = null;
 
             final ListTag<StringTag> sherds = new ListTag<>(StringTag.class);
@@ -510,7 +511,7 @@ public final class StructuredDataConverter {
             final ArmorTrimStorage trimStorage = connection.get(ArmorTrimStorage.class);
             if (data.material().isDirect()) {
                 final CompoundTag materialTag = new CompoundTag();
-                final ArmorTrimMaterial material = data.material().value();
+                final ArmorTrimMaterial1_20_5 material = data.material().value();
                 materialTag.putString("asset_name", material.assetName());
 
                 final String ingredientName = toMappedItemName(material.itemId());
@@ -551,10 +552,22 @@ public final class StructuredDataConverter {
             } else {
                 final String oldKey = trimStorage.trimPatterns().idToKey(data.pattern().id());
                 if (oldKey != null) {
-                    trimTag.putString("pattern", oldKey);
+                    if (!"flow".equals(oldKey) && !"bolt".equals(oldKey)) {
+                        trimTag.putString("pattern", oldKey);
+                    } else if (backupInconvertibleData) {
+                        final CompoundTag backupTrim = trimTag.copy();
+                        if (!data.material().isDirect()) {
+                            backupTrim.putInt("material", data.material().id());
+                        }
+                        backupTrim.putInt("pattern", data.pattern().id());
+                        backupTrim.putBoolean("show_in_tooltip", data.showInTooltip());
+                        getBackupTag(tag).put("trim", backupTrim);
+                    }
                 }
             }
-            tag.put("Trim", trimTag);
+            if (trimTag.contains("material") && trimTag.contains("pattern")) {
+                tag.put("Trim", trimTag);
+            }
             if (!data.showInTooltip()) {
                 putHideFlag(tag, HIDE_ARMOR_TRIM);
             }
@@ -722,6 +735,7 @@ public final class StructuredDataConverter {
 
     private void convertBlockPredicates(final CompoundTag tag, final AdventureModePredicate data, final String key, final int hideFlag) {
         final ListTag<StringTag> predicatedListTag = new ListTag<>(StringTag.class);
+        int length = 0;
         for (final BlockPredicate predicate : data.predicates()) {
             final HolderSet holders = predicate.holderSet();
             if (holders == null) {
@@ -731,9 +745,10 @@ public final class StructuredDataConverter {
                 }
                 continue;
             }
+
+            final String conditions = serializeBlockConditions(predicate);
             if (holders.hasTagKey()) {
-                final String tagKey = "#" + holders.tagKey();
-                predicatedListTag.add(serializeBlockPredicate(predicate, tagKey));
+                predicatedListTag.add(new StringTag("#" + holders.tagKey() + conditions));
             } else {
                 for (final int id : holders.ids()) {
                     final String name = Protocol1_20_3To1_20_5.MAPPINGS.blockName(id);
@@ -743,7 +758,13 @@ public final class StructuredDataConverter {
                         }
                         continue;
                     }
-                    predicatedListTag.add(serializeBlockPredicate(predicate, name));
+
+                    length += name.length() + conditions.length();
+                    if (length > 128 * 1024) {
+                        break;
+                    }
+
+                    predicatedListTag.add(new StringTag(name + conditions));
                 }
             }
         }
@@ -754,21 +775,22 @@ public final class StructuredDataConverter {
         }
     }
 
-    private StringTag serializeBlockPredicate(final BlockPredicate predicate, final String identifier) {
-        final StringBuilder builder = new StringBuilder(identifier);
+    private String serializeBlockConditions(final BlockPredicate predicate) {
+        final StringBuilder builder = new StringBuilder();
         if (predicate.propertyMatchers() != null) {
+            final StringJoiner properties = new StringJoiner(",", "[", "]").setEmptyValue("");
             for (final StatePropertyMatcher matcher : predicate.propertyMatchers()) {
                 // Ranges were introduced in 1.20.5, so only handle the simple case
                 if (matcher.matcher().isLeft()) {
-                    builder.append(matcher.name()).append('=');
-                    builder.append(matcher.matcher().left());
+                    properties.add(matcher.name() + "=" + matcher.matcher().left());
                 }
             }
+            builder.append(properties);
         }
         if (predicate.tag() != null) {
             builder.append(predicate.tag());
         }
-        return new StringTag(builder.toString());
+        return builder.toString();
     }
 
     private CompoundTag convertExplosion(final FireworkExplosion explosion) {

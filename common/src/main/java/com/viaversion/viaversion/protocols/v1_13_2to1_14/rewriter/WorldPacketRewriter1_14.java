@@ -20,7 +20,6 @@ package com.viaversion.viaversion.protocols.v1_13_2to1_14.rewriter;
 import com.viaversion.nbt.tag.CompoundTag;
 import com.viaversion.nbt.tag.LongArrayTag;
 import com.viaversion.viaversion.api.Via;
-import com.viaversion.viaversion.api.connection.UserConnection;
 import com.viaversion.viaversion.api.minecraft.BlockFace;
 import com.viaversion.viaversion.api.minecraft.ClientWorld;
 import com.viaversion.viaversion.api.minecraft.chunks.Chunk;
@@ -38,6 +37,7 @@ import com.viaversion.viaversion.protocols.v1_13_2to1_14.Protocol1_13_2To1_14;
 import com.viaversion.viaversion.protocols.v1_13_2to1_14.packet.ClientboundPackets1_14;
 import com.viaversion.viaversion.protocols.v1_13_2to1_14.storage.EntityTracker1_14;
 import com.viaversion.viaversion.util.CompactArrayUtil;
+import it.unimi.dsi.fastutil.ints.IntSet;
 import java.util.Arrays;
 
 public class WorldPacketRewriter1_14 {
@@ -120,12 +120,15 @@ public class WorldPacketRewriter1_14 {
         });
 
         protocol.registerClientbound(ClientboundPackets1_13.LEVEL_CHUNK, wrapper -> {
-            ClientWorld clientWorld = wrapper.user().getClientWorld(Protocol1_13_2To1_14.class);
+            ClientWorld clientWorld = wrapper.user().storables(protocol).clientWorld();
             Chunk chunk = wrapper.read(ChunkType1_13.forEnvironment(clientWorld.getEnvironment()));
             wrapper.write(ChunkType1_14.TYPE, chunk);
 
             int[] motionBlocking = new int[16 * 16];
             int[] worldSurface = new int[16 * 16];
+
+            boolean nonFullBlockLightFix = Via.getConfig().isNonFullBlockLightFix();
+            IntSet nonFullBlocks = protocol.getMappingData().getNonFullBlocks();
 
             for (int s = 0; s < chunk.getSections().length; s++) {
                 ChunkSection section = chunk.getSections()[s];
@@ -162,7 +165,7 @@ public class WorldPacketRewriter1_14 {
                     }
 
                     // Manually update light for non-full blocks (block light must not be sent)
-                    if (Via.getConfig().isNonFullBlockLightFix() && protocol.getMappingData().getNonFullBlocks().contains(id)) {
+                    if (nonFullBlockLightFix && nonFullBlocks.contains(id)) {
                         int x = ChunkSection.xFromIndex(idx);
                         int z = ChunkSection.zFromIndex(idx);
                         setNonFullLight(chunk, section, s, x, y, z);
@@ -218,7 +221,7 @@ public class WorldPacketRewriter1_14 {
                 lightPacket.write(Types.BYTE_ARRAY_PRIMITIVE, section.getLight().getBlockLight());
             }
 
-            EntityTracker1_14 entityTracker = wrapper.user().getEntityTracker(Protocol1_13_2To1_14.class);
+            EntityTracker1_14 entityTracker = wrapper.user().getEntityTracker(protocol);
             int diffX = Math.abs(entityTracker.getChunkCenterX() - chunk.getX());
             int diffZ = Math.abs(entityTracker.getChunkCenterZ() - chunk.getZ());
             if (entityTracker.isForceSendCenterChunk()
@@ -279,14 +282,14 @@ public class WorldPacketRewriter1_14 {
                 handler(wrapper -> {
                     short difficulty = wrapper.read(Types.UNSIGNED_BYTE); // 19w11a removed difficulty from respawn
 
-                    ClientWorld clientWorld = wrapper.user().getClientWorld(Protocol1_13_2To1_14.class);
+                    ClientWorld clientWorld = wrapper.user().storables(protocol).clientWorld();
                     int dimensionId = wrapper.get(Types.INT, 0);
 
                     if (!clientWorld.setEnvironment(dimensionId)) {
                         return;
                     }
 
-                    EntityTracker1_14 entityTracker = wrapper.user().getEntityTracker(Protocol1_13_2To1_14.class);
+                    EntityTracker1_14 entityTracker = wrapper.user().getEntityTracker(protocol);
                     entityTracker.clearEntities();
 
                     // The client may reset the center chunk if dimension is changed
@@ -297,10 +300,8 @@ public class WorldPacketRewriter1_14 {
                     difficultyPacket.write(Types.BOOLEAN, false); // Unknown value added in 19w11a
                     difficultyPacket.scheduleSend(protocol.getClass());
 
-                    // Manually send the packet and update the viewdistance after
-                    wrapper.send(Protocol1_13_2To1_14.class);
-                    wrapper.cancel();
-                    sendViewDistancePacket(wrapper.user());
+                    // Update the view distance after
+                    sendViewDistancePacketAfter(wrapper);
                 });
             }
         });
@@ -313,10 +314,10 @@ public class WorldPacketRewriter1_14 {
         });
     }
 
-    static void sendViewDistancePacket(UserConnection connection) {
-        PacketWrapper setViewDistance = PacketWrapper.create(ClientboundPackets1_14.SET_CHUNK_CACHE_RADIUS, connection);
+    static void sendViewDistancePacketAfter(PacketWrapper wrapper) {
+        PacketWrapper setViewDistance = wrapper.create(ClientboundPackets1_14.SET_CHUNK_CACHE_RADIUS);
         setViewDistance.write(Types.VAR_INT, WorldPacketRewriter1_14.SERVERSIDE_VIEW_DISTANCE);
-        setViewDistance.send(Protocol1_13_2To1_14.class);
+        setViewDistance.sendAfter(wrapper, Protocol1_13_2To1_14.class);
     }
 
     private static long[] encodeHeightMap(int[] heightMap) {
@@ -385,7 +386,7 @@ public class WorldPacketRewriter1_14 {
 
         if (skyLight != 0) {
             if (!section.getLight().hasSkyLight()) {
-                byte[] newSkyLight = new byte[2028];
+                byte[] newSkyLight = new byte[2048];
                 section.getLight().setSkyLight(newSkyLight);
             }
 

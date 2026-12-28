@@ -19,6 +19,7 @@ package com.viaversion.viaversion.rewriter;
 
 import com.google.gson.JsonElement;
 import com.viaversion.nbt.tag.Tag;
+import com.viaversion.viaversion.api.Via;
 import com.viaversion.viaversion.api.connection.UserConnection;
 import com.viaversion.viaversion.api.data.FullMappings;
 import com.viaversion.viaversion.api.data.MappingData;
@@ -26,22 +27,29 @@ import com.viaversion.viaversion.api.data.Mappings;
 import com.viaversion.viaversion.api.data.item.ItemHasher;
 import com.viaversion.viaversion.api.minecraft.item.HashedItem;
 import com.viaversion.viaversion.api.minecraft.item.Item;
+import com.viaversion.viaversion.api.minecraft.item.StructuredItem;
 import com.viaversion.viaversion.api.protocol.Protocol;
 import com.viaversion.viaversion.api.protocol.packet.ClientboundPacketType;
 import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
 import com.viaversion.viaversion.api.protocol.packet.ServerboundPacketType;
 import com.viaversion.viaversion.api.protocol.remapper.PacketHandlers;
+import com.viaversion.viaversion.api.protocol.version.ProtocolVersion;
 import com.viaversion.viaversion.api.rewriter.ComponentRewriter;
 import com.viaversion.viaversion.api.rewriter.RewriterBase;
 import com.viaversion.viaversion.api.type.Type;
 import com.viaversion.viaversion.api.type.Types;
+import com.viaversion.viaversion.api.type.types.item.ItemType1_20_5;
 import com.viaversion.viaversion.api.type.types.version.VersionedTypesHolder;
 import com.viaversion.viaversion.data.item.ItemHasherBase;
 import com.viaversion.viaversion.data.item.OriginalHashedItem;
+import com.viaversion.viaversion.util.Key;
 import com.viaversion.viaversion.util.Limit;
 import com.viaversion.viaversion.util.Rewritable;
 import it.unimi.dsi.fastutil.ints.Int2IntMap;
+import it.unimi.dsi.fastutil.ints.IntIterator;
 import it.unimi.dsi.fastutil.ints.IntSet;
+import java.util.function.Supplier;
+import java.util.logging.Level;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 public class ItemRewriter<C extends ClientboundPacketType, S extends ServerboundPacketType,
@@ -56,9 +64,11 @@ public class ItemRewriter<C extends ClientboundPacketType, S extends Serverbound
     private final Type<Item> mappedItemCostType;
     private final Type<Item> optionalItemCostType;
     private final Type<Item> mappedOptionalItemCostType;
+    private final String nbtTagName;
 
     public ItemRewriter(T protocol) {
         super(protocol);
+        this.nbtTagName = "VV|" + protocol.getClass().getSimpleName();
         final VersionedTypesHolder types = protocol.types();
         final VersionedTypesHolder mappedTypes = protocol.mappedTypes();
         this.itemType = types.item();
@@ -75,12 +85,14 @@ public class ItemRewriter<C extends ClientboundPacketType, S extends Serverbound
 
     public ItemRewriter(T protocol, Type<Item> itemType, Type<Item[]> itemArrayType, Type<Item> mappedItemType, Type<Item[]> mappedItemArrayType) {
         super(protocol);
+        this.nbtTagName = "VV|" + protocol.getClass().getSimpleName();
         this.itemType = itemType;
         this.itemArrayType = itemArrayType;
         this.mappedItemType = mappedItemType;
         this.mappedItemArrayType = mappedItemArrayType;
-        this.itemTemplateType = null;
-        this.mappedItemTemplateType = null;
+        // Separate item template types were added in 26.1
+        this.itemTemplateType = itemType;
+        this.mappedItemTemplateType = mappedItemType;
         this.itemCostType = null;
         this.mappedItemCostType = null;
         this.optionalItemCostType = null;
@@ -289,6 +301,10 @@ public class ItemRewriter<C extends ClientboundPacketType, S extends Serverbound
     public void registerContainerClick1_17_1(S packetType, Type<? extends Number> containerIdType) {
         protocol.registerServerbound(packetType, wrapper -> {
             wrapper.passthrough(containerIdType); // Container id
+            if (ignore1_20_5ClickItems(wrapper, itemType, itemType instanceof ItemType1_20_5 ? StructuredItem::empty : () -> null)) {
+                return;
+            }
+
             wrapper.passthrough(Types.VAR_INT); // State id
             wrapper.passthrough(Types.SHORT); // Slot
             wrapper.passthrough(Types.BYTE); // Button
@@ -304,6 +320,44 @@ public class ItemRewriter<C extends ClientboundPacketType, S extends Serverbound
             // Carried item
             wrapper.write(itemType, handleItemToServer(wrapper.user(), wrapper.read(mappedItemType)));
         });
+    }
+
+    /**
+     * Drops the item data of container clicks sent by 1.20.5-1.21.4 clients without reading it,
+     * so the click still goes through, but the server resyncs the whole container afterwards.
+     * <p>
+     * Has to be called right after the container id has been handled.
+     * If this returns true, the packet is already in a fully read state.
+     *
+     * @param wrapper          container click packet wrapper
+     * @param carriedItemType  type of the carried item in the written packet
+     * @param emptyCarriedItem supplier of an empty carried item for the given type
+     * @param <T>              carried item type
+     * @return true if the item data has been dropped
+     */
+    public static <T> boolean ignore1_20_5ClickItems(final PacketWrapper wrapper, final Type<T> carriedItemType, final Supplier<@Nullable T> emptyCarriedItem) {
+        if (!shouldIgnore1_20_5ClickItems(wrapper.user())) {
+            return false;
+        }
+
+        // Replace the state ID with an invalid one. The server only ever uses positive numbers in the short range
+        wrapper.read(Types.VAR_INT);
+        wrapper.write(Types.VAR_INT, -1);
+
+        wrapper.passthrough(Types.SHORT); // Slot
+        wrapper.passthrough(Types.BYTE); // Button
+        wrapper.passthrough(Types.VAR_INT); // Mode
+
+        // Clear all the items
+        wrapper.clearInputBuffer();
+        wrapper.write(Types.VAR_INT, 0); // Changed slots
+        wrapper.write(carriedItemType, emptyCarriedItem.get()); // Carried item
+        return true;
+    }
+
+    public static boolean shouldIgnore1_20_5ClickItems(final UserConnection connection) {
+        return Via.getConfig().ignore1_20_5To1_21_4ClickItems()
+            && connection.getProtocolInfo().protocolVersion().betweenInclusive(ProtocolVersion.v1_20_5, ProtocolVersion.v1_21_4);
     }
 
     public void registerContainerClick1_21_5(S packetType) {
@@ -353,16 +407,17 @@ public class ItemRewriter<C extends ClientboundPacketType, S extends Serverbound
     }
 
     public void registerCustomPayloadTradeList(C packetType) {
-        protocol.registerClientbound(packetType, new PacketHandlers() {
-            @Override
-            protected void register() {
-                map(Types.STRING); // 0 - Channel
-                handlerSoftFail(wrapper -> {
-                    final String channel = wrapper.get(Types.STRING, 0);
-                    if (channel.equals("MC|TrList")) {
-                        handleTradeList(wrapper);
-                    }
-                });
+        protocol.registerClientbound(packetType, wrapper -> {
+            if (wrapper.passthrough(Types.STRING).equals("MC|TrList")) {
+                PacketHandlers.softFailing(wrapper, this::handleTradeList);
+            }
+        });
+    }
+
+    public void registerCustomPayloadTradeList(C packetType, String channel) {
+        protocol.registerClientbound(packetType, wrapper -> {
+            if (Key.namespaced(wrapper.passthrough(Types.STRING)).equals(channel)) {
+                PacketHandlers.softFailing(wrapper, this::handleTradeList);
             }
         });
     }
@@ -509,20 +564,7 @@ public class ItemRewriter<C extends ClientboundPacketType, S extends Serverbound
 
                 // Display data
                 if (wrapper.passthrough(Types.BOOLEAN)) {
-                    final Tag title = wrapper.passthrough(Types.TRUSTED_TAG);
-                    final Tag description = wrapper.passthrough(Types.TRUSTED_TAG);
-                    final ComponentRewriter componentRewriter = protocol.getComponentRewriter();
-                    if (componentRewriter != null) {
-                        componentRewriter.processTag(wrapper.user(), title);
-                        componentRewriter.processTag(wrapper.user(), description);
-                    }
-
-                    passthroughClientboundItemTemplate(wrapper); // Icon
-                    wrapper.passthrough(Types.VAR_INT); // Frame type
-                    int flags = wrapper.passthrough(Types.INT); // Flags
-                    if ((flags & 1) != 0) {
-                        wrapper.passthrough(Types.STRING); // Background texture
-                    }
+                    passthroughAdvancementDisplayData(wrapper);
                     wrapper.passthrough(Types.FLOAT); // X
                     wrapper.passthrough(Types.FLOAT); // Y
                 }
@@ -535,6 +577,49 @@ public class ItemRewriter<C extends ClientboundPacketType, S extends Serverbound
                 wrapper.passthrough(Types.BOOLEAN); // Send telemetry
             }
         });
+    }
+
+    public void registerAdvancements26_3(final C packetType) {
+        protocol.registerClientbound(packetType, wrapper -> {
+            wrapper.passthrough(Types.BOOLEAN); // Reset/clear
+            final int size = wrapper.passthrough(Types.VAR_INT);
+            for (int i = 0; i < size; i++) {
+                wrapper.passthrough(Types.STRING); // Identifier
+                wrapper.passthrough(Types.OPTIONAL_STRING); // Parent
+
+                // Display data
+                if (wrapper.passthrough(Types.BOOLEAN)) {
+                    passthroughAdvancementDisplayData(wrapper);
+                }
+
+                final int requirements = wrapper.passthrough(Types.VAR_INT);
+                for (int array = 0; array < requirements; array++) {
+                    wrapper.passthrough(Types.STRING_ARRAY);
+                }
+
+                wrapper.passthrough(Types.BOOLEAN); // Send telemetry
+
+                wrapper.passthrough(Types.FLOAT); // X
+                wrapper.passthrough(Types.FLOAT); // Y
+            }
+        });
+    }
+
+    private void passthroughAdvancementDisplayData(final PacketWrapper wrapper) {
+        final Tag title = wrapper.passthrough(Types.TRUSTED_TAG);
+        final Tag description = wrapper.passthrough(Types.TRUSTED_TAG);
+        final ComponentRewriter componentRewriter = protocol.getComponentRewriter();
+        if (componentRewriter != null) {
+            componentRewriter.processTag(wrapper.user(), title);
+            componentRewriter.processTag(wrapper.user(), description);
+        }
+
+        passthroughClientboundItemTemplate(wrapper); // Icon
+        wrapper.passthrough(Types.VAR_INT); // Frame type
+        final int flags = wrapper.passthrough(Types.INT); // Flags
+        if ((flags & 1) != 0) {
+            wrapper.passthrough(Types.STRING); // Background texture
+        }
     }
 
     public void registerSetCursorItem(C packetType) {
@@ -603,39 +688,52 @@ public class ItemRewriter<C extends ClientboundPacketType, S extends Serverbound
     }
 
     protected <T extends ItemHasher> @Nullable T itemHasher(final UserConnection connection) {
-        return connection.getItemHasher(protocol.getClass());
+        return connection.getItemHasher(protocol);
     }
 
     protected void updateHashedItemDataComponentIds(final HashedItem item, final FullMappings mappings) {
+        // Do the whole extra dance to avoid unnecessary allocation, though it's required to avoid collisions of mapped and unmapped ids
         final Int2IntMap addedData = item.dataHashesById();
-        if (!addedData.isEmpty()) {
-            for (final int id : addedData.keySet().toIntArray()) {
-                final int mappedId = mappings.getNewId(id);
-                if (mappedId == id) {
-                    continue;
-                }
+        if (!addedData.isEmpty() && hasChangedIds(addedData.keySet(), mappings)) {
+            final int[] ids = new int[addedData.size()];
+            final int[] hashes = new int[ids.length];
+            int i = 0;
+            for (final Int2IntMap.Entry entry : addedData.int2IntEntrySet()) {
+                ids[i] = entry.getIntKey();
+                hashes[i++] = entry.getIntValue();
+            }
 
-                final int hash = addedData.remove(id);
+            addedData.clear();
+            for (i = 0; i < ids.length; i++) {
+                final int mappedId = mappings.getNewId(ids[i]);
                 if (mappedId != -1) {
-                    addedData.put(mappedId, hash);
+                    addedData.put(mappedId, hashes[i]);
                 }
             }
         }
 
         final IntSet removedData = item.removedDataIds();
-        if (!removedData.isEmpty()) {
-            for (final int id : removedData.toIntArray()) {
+        if (!removedData.isEmpty() && hasChangedIds(removedData, mappings)) {
+            final int[] ids = removedData.toIntArray();
+            removedData.clear();
+            for (final int id : ids) {
                 final int mappedId = mappings.getNewId(id);
-                if (mappedId == id) {
-                    continue;
-                }
-
-                removedData.remove(id);
                 if (mappedId != -1) {
                     removedData.add(mappedId);
                 }
             }
         }
+    }
+
+    private boolean hasChangedIds(final IntSet ids, final FullMappings mappings) {
+        final IntIterator iterator = ids.iterator();
+        while (iterator.hasNext()) {
+            final int id = iterator.nextInt();
+            if (mappings.getNewId(id) != id) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @Override
@@ -666,5 +764,10 @@ public class ItemRewriter<C extends ClientboundPacketType, S extends Serverbound
     @Override
     public Type<Item> mappedItemTemplateType() {
         return mappedItemTemplateType;
+    }
+
+    @Override
+    public String nbtTagName() {
+        return nbtTagName;
     }
 }

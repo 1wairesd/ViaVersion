@@ -76,7 +76,7 @@ public class Protocol1_11_1To1_12 extends AbstractProtocol<ClientboundPackets1_9
         });
 
         registerClientbound(ClientboundPackets1_9_3.LEVEL_CHUNK, wrapper -> {
-            ClientWorld clientWorld = wrapper.user().getClientWorld(Protocol1_11_1To1_12.class);
+            ClientWorld clientWorld = wrapper.user().storables(this).clientWorld();
 
             ChunkType1_9_3 type = ChunkType1_9_3.forEnvironment(clientWorld.getEnvironment());
             Chunk chunk = wrapper.passthrough(type);
@@ -86,22 +86,20 @@ public class Protocol1_11_1To1_12 extends AbstractProtocol<ClientboundPackets1_9
                 if (section == null) continue;
                 DataPalette blocks = section.palette(PaletteType.BLOCKS);
 
-                for (int idx = 0; idx < ChunkSection.SIZE; idx++) {
-                    int id = blocks.idAt(idx) >> 4;
-                    // Is this a bed?
-                    if (id != 26) continue;
-
+                final int sectionY = s << 4;
+                // Is this a bed?
+                blocks.forEachMatchingCoordinate(id -> id >> 4 == 26, idx -> {
                     //  NBT -> { color:14, x:132, y:64, z:222, id:"minecraft:bed" } (Debug output)
                     CompoundTag tag = new CompoundTag();
                     tag.put("color", new IntTag(14)); // Set color to red (Default in previous versions)
                     tag.put("x", new IntTag(ChunkSection.xFromIndex(idx) + (chunk.getX() << 4)));
-                    tag.put("y", new IntTag(ChunkSection.yFromIndex(idx) + (s << 4)));
+                    tag.put("y", new IntTag(ChunkSection.yFromIndex(idx) + sectionY));
                     tag.put("z", new IntTag(ChunkSection.zFromIndex(idx) + (chunk.getZ() << 4)));
                     tag.put("id", new StringTag("minecraft:bed"));
 
                     // Add a fake block entity
                     chunk.getBlockEntities().add(tag);
-                }
+                });
             }
         });
 
@@ -173,8 +171,8 @@ public class Protocol1_11_1To1_12 extends AbstractProtocol<ClientboundPackets1_9
 
     @Override
     public void init(UserConnection userConnection) {
-        userConnection.addEntityTracker(this.getClass(), new EntityTrackerBase(userConnection, EntityTypes1_12.EntityType.PLAYER));
-        userConnection.addClientWorld(this.getClass(), new ClientWorld());
+        addEntityTracker(userConnection, new EntityTrackerBase(userConnection, EntityTypes1_12.EntityType.PLAYER));
+        userConnection.storables(this).setClientWorld(new ClientWorld());
     }
 
     @Override

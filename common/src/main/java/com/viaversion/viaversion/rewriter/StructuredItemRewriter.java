@@ -35,8 +35,7 @@ import com.viaversion.viaversion.api.minecraft.data.StructuredDataContainer;
 import com.viaversion.viaversion.api.minecraft.data.StructuredDataKey;
 import com.viaversion.viaversion.api.minecraft.item.HashedItem;
 import com.viaversion.viaversion.api.minecraft.item.Item;
-import com.viaversion.viaversion.api.minecraft.item.data.FilterableComponent;
-import com.viaversion.viaversion.api.minecraft.item.data.WrittenBook;
+import com.viaversion.viaversion.api.minecraft.item.data.SuspiciousStewEffect;
 import com.viaversion.viaversion.api.protocol.Protocol;
 import com.viaversion.viaversion.api.protocol.packet.ClientboundPacketType;
 import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
@@ -76,6 +75,7 @@ public class StructuredItemRewriter<C extends ClientboundPacketType, S extends S
             return item;
         }
 
+        removeServerBackupData(item);
         final ItemHasherBase itemHasher = itemHasher(connection); // get the original hashed item and store it later if there are any changes that could affect the data hashes
         final HashedItem originalHashedItem = hashItemIfNeeded(connection, item, itemHasher); // non-null if tracking is actually necessary here
 
@@ -96,6 +96,7 @@ public class StructuredItemRewriter<C extends ClientboundPacketType, S extends S
 
         handleRewritablesToClient(connection, dataContainer, itemHasher);
         handleItemDataComponentsToClient(connection, item, dataContainer);
+        dataContainer.removeUnmappedData();
 
         if (originalHashedItem != null) {
             storeOriginalHashedItemIfNeeded(connection, item, itemHasher, originalHashedItem); // has to be called AFTER all modifications - override handleItemDataComponentsToClient instead of this method if needed
@@ -120,15 +121,20 @@ public class StructuredItemRewriter<C extends ClientboundPacketType, S extends S
         }
 
         final CompoundTag customData = item.dataContainer().get(StructuredDataKey.CUSTOM_DATA);
-        final CompoundTag originalHashes;
-        if (customData != null && (originalHashes = customData.getCompoundTag(ORIGINAL_HASHES_KEY)) != null) {
+        final CompoundTag originalHashes = customData != null ? customData.getCompoundTag(ORIGINAL_HASHES_KEY) : null;
+        if (originalHashes != null) {
             if (isFirstServerbound(connection)) {
                 // Get the item that was originally saved when there was the first hash change to cache in this protocol,
                 // so that it can be cached in the hasher
-                return backedUpOriginalHashes(originalHashes, item);
+                final OriginalHashedItem backedUpItem = backedUpOriginalHashes(connection, originalHashes, item);
+                if (backedUpItem != null) {
+                    return backedUpItem;
+                }
+            } else if (backupProtocol(connection, originalHashes.getString("backup_tag")) != null) {
+                // If the original has already been saved and this isn't the final clientbound protocol, no need to do anything else
+                return null;
             }
-            // If the original has already been saved and this isn't the final clientbound protocol, no need to do anything else
-            return null;
+            // Otherwise not written in this pipeline, e.g. by another instance behind a proxy
         }
         return hasher.toHashedItem(item, false);
     }
@@ -195,30 +201,53 @@ public class StructuredItemRewriter<C extends ClientboundPacketType, S extends S
         updateHashedItemDataComponentIds(item, mappingData.getDataComponentSerializerMappings().inverse());
     }
 
+    protected void removeServerBackupData(final Item item) {
+        final CompoundTag customData = item.dataContainer().get(StructuredDataKey.CUSTOM_DATA);
+        if (customData != null) {
+            // Backups of this protocol are removed before reaching the server, so the server should not send any
+            final String tagName = nbtTagName();
+            customData.keySet().removeIf(key -> key.startsWith(tagName) && key.startsWith("|", tagName.length()));
+        }
+    }
+
     protected boolean isFirstServerbound(final UserConnection connection) {
         // Only actually cache the original item once in the final clientbound/first serverbound protocol
         for (final Protocol<?, ?, ?, ?> protocol : connection.getProtocolInfo().getPipeline().pipes()) {
-            if (connection.getItemHasher(protocol.getClass()) instanceof ItemHasherBase) {
+            if (!protocol.isBaseProtocol() && connection.getItemHasher(protocol) instanceof ItemHasherBase) {
                 return protocol.getClass() == this.protocol.getClass();
             }
         }
         return false;
     }
 
-    protected @Nullable OriginalHashedItem backedUpOriginalHashes(final CompoundTag originalHashes, final Item item) {
+    protected @Nullable OriginalHashedItem backedUpOriginalHashes(final UserConnection connection, final CompoundTag originalHashes, final Item item) {
         final IntTag idTag = originalHashes.getIntTag("id");
         final String backupTagName = originalHashes.getString("backup_tag");
         if (idTag == null || backupTagName == null) {
             return null;
         }
 
+        // Only accept hashes written by a protocol of this pipeline
+        final Protocol<?, ?, ?, ?> backupProtocol = backupProtocol(connection, backupTagName);
+        final MappingData mappingData = backupProtocol != null ? backupProtocol.getMappingData() : null;
+        final Mappings itemMappings = mappingData != null ? mappingData.getItemMappings() : null;
+        final FullMappings dataComponentMappings = mappingData != null ? mappingData.getDataComponentSerializerMappings() : null;
+        if (itemMappings == null || dataComponentMappings == null || idTag.asInt() < 0 || idTag.asInt() >= itemMappings.size()) {
+            return null;
+        }
+
+        final int dataComponentTypes = dataComponentMappings.size();
         final OriginalHashedItem hashedItem = new OriginalHashedItem(idTag.asInt(), item.amount(), backupTagName);
         try {
             for (final Map.Entry<String, Tag> entry : originalHashes.entrySet()) {
                 if (entry.getValue() instanceof IntTag hashTag) {
                     final String key = entry.getKey();
                     if (!key.equals("id")) {
-                        hashedItem.dataHashesById().put(Integer.parseInt(key), hashTag.asInt());
+                        final int id = Integer.parseInt(key);
+                        if (id < 0 || id >= dataComponentTypes) {
+                            return null;
+                        }
+                        hashedItem.dataHashesById().put(id, hashTag.asInt());
                     }
                 }
             }
@@ -229,10 +258,27 @@ public class StructuredItemRewriter<C extends ClientboundPacketType, S extends S
         final IntArrayTag removedTag = originalHashes.getIntArrayTag("removed");
         if (removedTag != null) {
             for (final int id : removedTag.getValue()) {
+                if (id < 0 || id >= dataComponentTypes) {
+                    return null;
+                }
                 hashedItem.removedDataIds().add(id);
             }
         }
         return hashedItem;
+    }
+
+    private @Nullable Protocol<?, ?, ?, ?> backupProtocol(final UserConnection connection, @Nullable final String backupTagName) {
+        if (backupTagName == null) {
+            return null;
+        }
+
+        for (final Protocol<?, ?, ?, ?> protocol : connection.getProtocolInfo().getPipeline().pipes()) {
+            if (!protocol.isBaseProtocol() && connection.getItemHasher(protocol) instanceof ItemHasherBase
+                && protocol.getItemRewriter() != null && protocol.getItemRewriter().nbtTagName().equals(backupTagName)) {
+                return protocol;
+            }
+        }
+        return null;
     }
 
     @Override
@@ -251,6 +297,7 @@ public class StructuredItemRewriter<C extends ClientboundPacketType, S extends S
         handleRewritablesToServer(connection, item.dataContainer());
         restoreBackupData(item);
         handleItemDataComponentsToServer(connection, item, item.dataContainer());
+        item.dataContainer().removeUnmappedData();
         return item;
     }
 
@@ -270,7 +317,7 @@ public class StructuredItemRewriter<C extends ClientboundPacketType, S extends S
         }
 
         container.setIdLookup(protocol, mappedNames); // Necessary to be set before trying to add values to the container
-        container.updateIds(protocol, dataComponentMappings::getNewId);
+        container.updateIds(dataComponentMappings::getNewId);
     }
 
     /**
@@ -290,16 +337,6 @@ public class StructuredItemRewriter<C extends ClientboundPacketType, S extends S
             if (lore != null) {
                 for (final Tag tag : lore) {
                     protocol.getComponentRewriter().processTag(connection, tag);
-                }
-            }
-
-            final WrittenBook book = container.get(StructuredDataKey.WRITTEN_BOOK_CONTENT);
-            if (book != null) {
-                for (final FilterableComponent page : book.pages()) {
-                    protocol.getComponentRewriter().processTag(connection, page.raw());
-                    if (page.isFiltered()) {
-                        protocol.getComponentRewriter().processTag(connection, page.filtered());
-                    }
                 }
             }
         }
@@ -347,6 +384,8 @@ public class StructuredItemRewriter<C extends ClientboundPacketType, S extends S
                 }
             } else if (value instanceof Rewritable rewritable) {
                 setDataUnchecked(data, rewritable.rewrite(connection, protocol, clientbound));
+            } else if (value instanceof SuspiciousStewEffect[] effects) {
+                setDataUnchecked(data, SuspiciousStewEffect.rewrite(effects, protocol, clientbound));
             } else if (value instanceof Holder<?> holder) {
                 final StructuredData<Holder<?>> holderData = (StructuredData<Holder<?>>) data;
                 if (holder.isDirect() && holder.value() instanceof Rewritable) {
@@ -397,11 +436,11 @@ public class StructuredItemRewriter<C extends ClientboundPacketType, S extends S
     /**
      * Stores inconvertible data in a backup tag. Called before data component modification to the item.
      *
-     * @param connection    user connection
-     * @param item          item to save data for
-     * @param dataContainer item data container
+     * @param connection user connection
+     * @param item       item to save data for
+     * @param container  item data container
      */
-    protected void backupInconvertibleData(final UserConnection connection, final Item item, final StructuredDataContainer dataContainer, final CompoundTag backupTag) {
+    protected void backupInconvertibleData(final UserConnection connection, final Item item, final StructuredDataContainer container, final CompoundTag backupTag) {
     }
 
     /**
@@ -423,11 +462,11 @@ public class StructuredItemRewriter<C extends ClientboundPacketType, S extends S
             if (customName != null) {
                 container.set(StructuredDataKey.CUSTOM_NAME, customName);
             }
+        }
 
-            final Tag itemName = removeBackupTag(customData, "item_name");
-            if (itemName != null) {
-                container.set(StructuredDataKey.ITEM_NAME, itemName);
-            }
+        final Tag itemName = removeBackupTag(customData, "item_name");
+        if (itemName != null) {
+            container.set(StructuredDataKey.ITEM_NAME, itemName);
         }
     }
 

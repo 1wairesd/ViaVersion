@@ -48,7 +48,7 @@ import com.viaversion.viaversion.protocols.v1_20_3to1_20_5.data.BannerPatterns1_
 import com.viaversion.viaversion.protocols.v1_20_3to1_20_5.packet.ClientboundConfigurationPackets1_20_5;
 import com.viaversion.viaversion.protocols.v1_20_3to1_20_5.packet.ClientboundPackets1_20_5;
 import com.viaversion.viaversion.protocols.v1_20_3to1_20_5.storage.AcknowledgedMessagesStorage;
-import com.viaversion.viaversion.protocols.v1_20_3to1_20_5.storage.ArmorTrimStorage;
+import com.viaversion.viaversion.protocols.v1_20_3to1_20_5.storage.ProtocolStorables1_20_5;
 import com.viaversion.viaversion.protocols.v1_20_3to1_20_5.storage.ScoreboardTeamStorage;
 import com.viaversion.viaversion.rewriter.EntityRewriter;
 import com.viaversion.viaversion.util.Key;
@@ -68,6 +68,10 @@ public final class EntityPacketRewriter1_20_5 extends EntityRewriter<Clientbound
 
     private static final UUID CREATIVE_BLOCK_INTERACTION_RANGE = UUID.fromString("736565d2-e1a7-403d-a3f8-1aeb3e302542");
     private static final UUID CREATIVE_ENTITY_INTERACTION_RANGE = UUID.fromString("98491ef6-97b1-4584-ae82-71a8cc85cf73");
+    private static final UUID NEGATIVE_JUMP_BOOST = UUID.fromString("5d0a3b8e-2f6c-4b1e-9a47-c3e1f0b7d264");
+    private static final int JUMP_BOOST_EFFECT = 7;
+    // 1.20.5+ skips jumps (and the sprint boost) at a jump power <= 1e-5F, keep it slightly above to mimic the old jump into the ground
+    private static final double MIN_JUMP_BOOST = -0.4199D;
 
     public EntityPacketRewriter1_20_5(final Protocol1_20_3To1_20_5 protocol) {
         super(protocol);
@@ -198,10 +202,11 @@ public final class EntityPacketRewriter1_20_5 extends EntityRewriter<Clientbound
                 }
 
                 // Track custom armor trims
+                final ProtocolStorables1_20_5 storables = wrapper.user().storables(protocol);
                 if (strippedKey.equals("trim_pattern")) {
-                    wrapper.user().get(ArmorTrimStorage.class).setTrimPatterns(toMappings(registryEntries));
+                    storables.armorTrims().setTrimPatterns(toMappings(registryEntries));
                 } else if (strippedKey.equals("trim_material")) {
-                    wrapper.user().get(ArmorTrimStorage.class).setTrimMaterials(toMappings(registryEntries));
+                    storables.armorTrims().setTrimMaterials(toMappings(registryEntries));
                 }
 
                 final PacketWrapper registryPacket = wrapper.create(ClientboundConfigurationPackets1_20_5.REGISTRY_DATA);
@@ -267,7 +272,8 @@ public final class EntityPacketRewriter1_20_5 extends EntityRewriter<Clientbound
                 handler(playerTrackerHandler());
                 handler(wrapper -> {
                     // Enforces secure chat - moved from server data (which is unfortunately sent a while after this)
-                    final AcknowledgedMessagesStorage storage = wrapper.user().get(AcknowledgedMessagesStorage.class);
+                    final ProtocolStorables1_20_5 storables = wrapper.user().storables(protocol);
+                    final AcknowledgedMessagesStorage storage = storables.acknowledgedMessages();
                     if (storage.secureChatEnforced() != null) {
                         // Just put in what we know if this is sent multiple times
                         wrapper.write(Types.BOOLEAN, storage.isSecureChatEnforced());
@@ -290,8 +296,8 @@ public final class EntityPacketRewriter1_20_5 extends EntityRewriter<Clientbound
             final DimensionData data = tracker(wrapper.user()).dimensionData(dimensionKey);
             wrapper.write(Types.VAR_INT, data.id());
 
-            wrapper.passthrough(Types.STRING); // World
-            worldDataTrackerHandlerByKey1_20_5(0).handle(wrapper); // Tracks world height and name for chunk data and entity (un)tracking
+            final String world = wrapper.passthrough(Types.STRING);
+            trackWorldDataByKey1_20_5(wrapper.user(), data.id(), world); // Tracks world height and name for chunk data and entity (un)tracking
             wrapper.passthrough(Types.LONG); // Seed
 
             final byte gamemode = wrapper.passthrough(Types.BYTE);
@@ -299,19 +305,42 @@ public final class EntityPacketRewriter1_20_5 extends EntityRewriter<Clientbound
             sendRangeAttributes(wrapper.user(), creativeMode);
             tracker(wrapper.user()).setInstaBuild(creativeMode);
 
-            wrapper.user().put(new ScoreboardTeamStorage());
+            final ProtocolStorables1_20_5 storables = wrapper.user().storables(protocol);
+            storables.setScoreboardTeams(new ScoreboardTeamStorage());
         });
 
         protocol.registerClientbound(ClientboundPackets1_20_3.UPDATE_MOB_EFFECT, wrapper -> {
-            wrapper.passthrough(Types.VAR_INT); // Entity ID
-            wrapper.passthrough(Types.VAR_INT); // Effect ID
+            final int entityId = wrapper.passthrough(Types.VAR_INT);
+            final int effectId = wrapper.passthrough(Types.VAR_INT);
 
             final byte amplifier = wrapper.read(Types.BYTE);
+            if (effectId == JUMP_BOOST_EFFECT && entityId == tracker(wrapper.user()).clientEntityId() && Via.getConfig().emulateNegativeJumpBoost()) {
+                if (amplifier < 0) {
+                    // Negative amplifiers are clamped to 0 by the client, emulate the reduced jump power with the jump strength attribute instead
+                    final PacketWrapper removeEffect = wrapper.create(ClientboundPackets1_20_5.REMOVE_MOB_EFFECT);
+                    removeEffect.write(Types.VAR_INT, entityId);
+                    removeEffect.write(Types.VAR_INT, effectId);
+                    removeEffect.send(Protocol1_20_3To1_20_5.class);
+
+                    sendJumpStrength(wrapper.user(), Math.max(0.1D * (amplifier + 1), MIN_JUMP_BOOST));
+                    wrapper.cancel();
+                    return;
+                }
+                sendJumpStrength(wrapper.user(), 0D);
+            }
             wrapper.write(Types.VAR_INT, (int) amplifier);
 
             wrapper.passthrough(Types.VAR_INT); // Duration
             wrapper.passthrough(Types.BYTE); // Flags
             wrapper.read(Types.OPTIONAL_COMPOUND_TAG); // Remove factor data
+        });
+
+        protocol.registerClientbound(ClientboundPackets1_20_3.REMOVE_MOB_EFFECT, wrapper -> {
+            final int entityId = wrapper.passthrough(Types.VAR_INT);
+            final int effectId = wrapper.passthrough(Types.VAR_INT);
+            if (effectId == JUMP_BOOST_EFFECT && entityId == tracker(wrapper.user()).clientEntityId() && Via.getConfig().emulateNegativeJumpBoost()) {
+                sendJumpStrength(wrapper.user(), 0D);
+            }
         });
 
         protocol.registerClientbound(ClientboundPackets1_20_3.UPDATE_ATTRIBUTES, wrapper -> {
@@ -427,6 +456,14 @@ public final class EntityPacketRewriter1_20_5 extends EntityRewriter<Clientbound
         } else {
             this.writeAttribute(wrapper, "player.entity_interaction_range", 3D, creativeMode ? CREATIVE_ENTITY_INTERACTION_RANGE : null, 2D);
         }
+        wrapper.scheduleSend(Protocol1_20_3To1_20_5.class);
+    }
+
+    private void sendJumpStrength(final UserConnection connection, final double jumpBoost) {
+        final PacketWrapper wrapper = PacketWrapper.create(ClientboundPackets1_20_5.UPDATE_ATTRIBUTES, connection);
+        wrapper.write(Types.VAR_INT, tracker(connection).clientEntityId());
+        wrapper.write(Types.VAR_INT, 1); // Number of attributes
+        this.writeAttribute(wrapper, "generic.jump_strength", 0.42D, jumpBoost != 0D ? NEGATIVE_JUMP_BOOST : null, jumpBoost);
         wrapper.scheduleSend(Protocol1_20_3To1_20_5.class);
     }
 

@@ -24,7 +24,6 @@ import com.viaversion.viaversion.api.connection.UserConnection;
 import com.viaversion.viaversion.api.data.MappingData;
 import com.viaversion.viaversion.api.minecraft.RegistryEntry;
 import com.viaversion.viaversion.api.minecraft.RegistryType;
-import com.viaversion.viaversion.api.minecraft.data.StructuredDataKey;
 import com.viaversion.viaversion.api.minecraft.data.version.StructuredDataKeys1_21_11;
 import com.viaversion.viaversion.api.minecraft.entities.EntityTypes1_21_11;
 import com.viaversion.viaversion.api.minecraft.entitydata.types.EntityDataTypes1_21_11;
@@ -39,6 +38,7 @@ import com.viaversion.viaversion.api.type.types.chunk.ChunkType26_1;
 import com.viaversion.viaversion.api.type.types.misc.ParticleType;
 import com.viaversion.viaversion.api.type.types.version.Types1_20_5;
 import com.viaversion.viaversion.api.type.types.version.VersionedTypes;
+import com.viaversion.viaversion.connection.ProtocolStorablesBase;
 import com.viaversion.viaversion.data.entity.EntityTrackerBase;
 import com.viaversion.viaversion.protocols.v1_21_11to26_1.data.MappingData26_1;
 import com.viaversion.viaversion.protocols.v1_21_11to26_1.packet.ClientboundPacket26_1;
@@ -49,8 +49,7 @@ import com.viaversion.viaversion.protocols.v1_21_11to26_1.rewriter.BlockItemPack
 import com.viaversion.viaversion.protocols.v1_21_11to26_1.rewriter.ComponentRewriter26_1;
 import com.viaversion.viaversion.protocols.v1_21_11to26_1.rewriter.EntityPacketRewriter26_1;
 import com.viaversion.viaversion.protocols.v1_21_11to26_1.rewriter.RegistryDataRewriter26_1;
-import com.viaversion.viaversion.protocols.v1_21_11to26_1.storage.PlayerSneaking;
-import com.viaversion.viaversion.protocols.v1_21_11to26_1.storage.TagsSent;
+import com.viaversion.viaversion.protocols.v1_21_11to26_1.storage.ProtocolStorables26_1;
 import com.viaversion.viaversion.protocols.v1_21_4to1_21_5.rewriter.RecipeDisplayRewriter1_21_5;
 import com.viaversion.viaversion.protocols.v1_21_5to1_21_6.packet.ServerboundPackets1_21_6;
 import com.viaversion.viaversion.protocols.v1_21_7to1_21_9.packet.ClientboundConfigurationPackets1_21_9;
@@ -92,21 +91,9 @@ public final class Protocol1_21_11To26_1 extends AbstractProtocol<ClientboundPac
         super.registerPackets();
 
         appendClientbound(ClientboundConfigurationPackets1_21_9.FINISH_CONFIGURATION, wrapper -> {
-            final PacketWrapper clocksPacket = wrapper.create(ClientboundConfigurationPackets1_21_9.REGISTRY_DATA);
-            clocksPacket.write(Types.STRING, "world_clock");
-            clocksPacket.write(Types.REGISTRY_ENTRY_ARRAY, new RegistryEntry[]{
-                new RegistryEntry("minecraft:overworld", new CompoundTag()),
-                new RegistryEntry("minecraft:the_end", new CompoundTag())
-            });
-            clocksPacket.send(Protocol1_21_11To26_1.class);
-
-            sendSoundVariants(wrapper, "cat_sound_variant", MAPPINGS.catSoundVariants());
-            sendSoundVariants(wrapper, "cow_sound_variant", MAPPINGS.cowSoundVariants());
-            sendSoundVariants(wrapper, "pig_sound_variant", MAPPINGS.pigSoundVariants());
-            sendSoundVariants(wrapper, "chicken_sound_variant", MAPPINGS.chickenSoundVariants());
-
             // Make sure the client gets damage types and banner patterns, even if the server doesn't send tags
-            if (!wrapper.user().has(TagsSent.class)) {
+            final ProtocolStorables26_1 storables = wrapper.user().storables(this);
+            if (!storables.tagsSent()) {
                 final PacketWrapper tagsPacket = wrapper.create(ClientboundConfigurationPackets1_21_9.UPDATE_TAGS);
                 tagsPacket.write(Types.VAR_INT, 0);
                 tagsPacket.send(Protocol1_21_11To26_1.class, false);
@@ -114,6 +101,10 @@ public final class Protocol1_21_11To26_1 extends AbstractProtocol<ClientboundPac
         });
 
         addRequiredRegistryEntries();
+        registryDataRewriter.addEntries("world_clock",
+            new RegistryEntry("minecraft:overworld", new CompoundTag()),
+            new RegistryEntry("minecraft:the_end", new CompoundTag())
+        );
         registryDataRewriter.addHandler("timeline", (key, tag) -> tag.putString("clock", "overworld"));
         registryDataRewriter.addHandler("wolf_sound_variant", (key, tag) -> {
             final CompoundTag sounds = new CompoundTag();
@@ -143,7 +134,13 @@ public final class Protocol1_21_11To26_1 extends AbstractProtocol<ClientboundPac
             addBabyAssetId(tag);
         });
         registryDataRewriter.addHandler("dimension_type", (key, tag) -> {
-            tag.putBoolean("has_ender_dragon_fight", Key.equals(key, "the_end"));
+            final String strippedKey = Key.stripMinecraftNamespace(key);
+            tag.putBoolean("has_ender_dragon_fight", strippedKey.equals("the_end"));
+
+            switch (strippedKey) {
+                case "overworld", "overworld_caves" -> tag.putString("default_clock", "minecraft:overworld");
+                case "the_end" -> tag.putString("default_clock", "minecraft:the_end");
+            }
 
             CompoundTag attributes = tag.getCompoundTag("attributes");
             if (attributes == null) {
@@ -151,7 +148,7 @@ public final class Protocol1_21_11To26_1 extends AbstractProtocol<ClientboundPac
                 tag.put("attributes", attributes);
             }
 
-            final int ambientLightColor = switch (Key.stripMinecraftNamespace(key)) {
+            final int ambientLightColor = switch (strippedKey) {
                 case "the_end" -> -12630209;
                 case "the_nether" -> -13621215;
                 case "overworld" -> -16119286;
@@ -164,12 +161,9 @@ public final class Protocol1_21_11To26_1 extends AbstractProtocol<ClientboundPac
 
             final long dayTime = wrapper.read(Types.LONG);
             final boolean tickDayTime = wrapper.read(Types.BOOLEAN);
-
-            wrapper.write(Types.VAR_INT, 1); // One!
-            wrapper.write(Types.VAR_INT, 0); // Overworld clock
-            wrapper.write(Types.VAR_LONG, dayTime); // Total ticks
-            wrapper.write(Types.FLOAT, 0F); // Partial tick
-            wrapper.write(Types.FLOAT, tickDayTime ? 1F : 0F); // Tick rate
+            wrapper.write(Types.VAR_INT, 2);
+            writeClockUpdate(wrapper, 0, dayTime, tickDayTime); // Overworld clock
+            writeClockUpdate(wrapper, 1, dayTime, tickDayTime); // The End clock
         });
 
         replaceClientbound(ClientboundPackets1_21_11.UPDATE_TAGS, this::handleTags);
@@ -184,16 +178,18 @@ public final class Protocol1_21_11To26_1 extends AbstractProtocol<ClientboundPac
         });
     }
 
-    private void handleTags(final PacketWrapper wrapper) {
-        tagRewriter.handleGeneric(wrapper);
-        wrapper.user().put(new TagsSent());
+    private void writeClockUpdate(final PacketWrapper wrapper, final int clockId, final long dayTime, final boolean tickDayTime) {
+        wrapper.write(Types.VAR_INT, clockId);
+        wrapper.write(Types.VAR_LONG, dayTime); // Total ticks
+        wrapper.write(Types.FLOAT, 0F); // Partial tick
+        wrapper.write(Types.FLOAT, tickDayTime ? 1F : 0F); // Tick rate
     }
 
-    private void sendSoundVariants(final PacketWrapper wrapper, final String key, final CompoundTag tag) {
-        final PacketWrapper clocksPacket = wrapper.create(ClientboundConfigurationPackets1_21_9.REGISTRY_DATA);
-        clocksPacket.write(Types.STRING, key);
-        clocksPacket.write(Types.REGISTRY_ENTRY_ARRAY, registryDataRewriter.entriesFromTag(tag));
-        clocksPacket.send(Protocol1_21_11To26_1.class);
+    private void handleTags(final PacketWrapper wrapper) {
+        tagRewriter.handleGeneric(wrapper);
+
+        final ProtocolStorables26_1 storables = wrapper.user().storables(this);
+        storables.setTagsSent(true);
     }
 
     private void addRequiredRegistryEntries() {
@@ -298,40 +294,17 @@ public final class Protocol1_21_11To26_1 extends AbstractProtocol<ClientboundPac
     public void init(final UserConnection connection) {
         addEntityTracker(connection, new EntityTrackerBase(connection, EntityTypes1_21_11.PLAYER));
         addItemHasher(connection);
-        connection.put(new PlayerSneaking());
+    }
+
+    @Override
+    public ProtocolStorablesBase createStorables() {
+        return new ProtocolStorables26_1();
     }
 
     @Override
     protected void onMappingDataLoaded() {
         ParticleType.Fillers.fill1_21_9(this);
-        mappedTypes().structuredData.filler(this).add(StructuredDataKey.CUSTOM_DATA, StructuredDataKey.MAX_STACK_SIZE, StructuredDataKey.MAX_DAMAGE,
-            StructuredDataKey.UNBREAKABLE1_21_5, StructuredDataKey.RARITY, StructuredDataKey.TOOLTIP_DISPLAY, StructuredDataKey.DAMAGE_RESISTANT26_1,
-            StructuredDataKey.CUSTOM_NAME, StructuredDataKey.LORE, StructuredDataKey.ENCHANTMENTS1_21_5,
-            StructuredDataKey.CUSTOM_MODEL_DATA1_21_4, StructuredDataKey.BLOCKS_ATTACKS26_1, StructuredDataKey.PROVIDES_BANNER_PATTERNS26_1,
-            StructuredDataKey.REPAIR_COST, StructuredDataKey.CREATIVE_SLOT_LOCK, StructuredDataKey.ENCHANTMENT_GLINT_OVERRIDE,
-            StructuredDataKey.INTANGIBLE_PROJECTILE, StructuredDataKey.STORED_ENCHANTMENTS1_21_5, StructuredDataKey.DYED_COLOR1_21_5,
-            StructuredDataKey.MAP_COLOR, StructuredDataKey.MAP_ID, StructuredDataKey.MAP_DECORATIONS, StructuredDataKey.MAP_POST_PROCESSING,
-            StructuredDataKey.POTION_CONTENTS1_21_2, StructuredDataKey.SUSPICIOUS_STEW_EFFECTS, StructuredDataKey.WRITABLE_BOOK_CONTENT,
-            StructuredDataKey.WRITTEN_BOOK_CONTENT, StructuredDataKey.TRIM1_21_5, StructuredDataKey.DEBUG_STICK_STATE, StructuredDataKey.ENTITY_DATA1_21_9,
-            StructuredDataKey.BUCKET_ENTITY_DATA, StructuredDataKey.BLOCK_ENTITY_DATA1_21_9, StructuredDataKey.INSTRUMENT26_1,
-            StructuredDataKey.RECIPES, StructuredDataKey.LODESTONE_TRACKER, StructuredDataKey.FIREWORK_EXPLOSION, StructuredDataKey.FIREWORKS,
-            StructuredDataKey.PROFILE1_21_9, StructuredDataKey.NOTE_BLOCK_SOUND, StructuredDataKey.BANNER_PATTERNS, StructuredDataKey.BASE_COLOR,
-            StructuredDataKey.POT_DECORATIONS, StructuredDataKey.BLOCK_STATE, StructuredDataKey.BEES1_21_9, StructuredDataKey.LOCK1_21_2,
-            StructuredDataKey.CONTAINER_LOOT, StructuredDataKey.TOOL1_21_5, StructuredDataKey.ITEM_NAME, StructuredDataKey.OMINOUS_BOTTLE_AMPLIFIER,
-            StructuredDataKey.FOOD1_21_2, StructuredDataKey.JUKEBOX_PLAYABLE26_1, StructuredDataKey.ATTRIBUTE_MODIFIERS1_21_6,
-            StructuredDataKey.REPAIRABLE, StructuredDataKey.ENCHANTABLE, StructuredDataKey.CONSUMABLE1_21_2, StructuredDataKey.ATTACK_RANGE,
-            StructuredDataKey.USE_COOLDOWN, StructuredDataKey.DAMAGE, StructuredDataKey.EQUIPPABLE1_21_6, StructuredDataKey.ITEM_MODEL,
-            StructuredDataKey.GLIDER, StructuredDataKey.TOOLTIP_STYLE, StructuredDataKey.DEATH_PROTECTION, StructuredDataKey.WEAPON,
-            StructuredDataKey.POTION_DURATION_SCALE, StructuredDataKey.VILLAGER_VARIANT, StructuredDataKey.WOLF_VARIANT, StructuredDataKey.WOLF_COLLAR,
-            StructuredDataKey.FOX_VARIANT, StructuredDataKey.SALMON_SIZE, StructuredDataKey.PARROT_VARIANT, StructuredDataKey.TROPICAL_FISH_PATTERN,
-            StructuredDataKey.TROPICAL_FISH_BASE_COLOR, StructuredDataKey.TROPICAL_FISH_PATTERN_COLOR, StructuredDataKey.MOOSHROOM_VARIANT,
-            StructuredDataKey.RABBIT_VARIANT, StructuredDataKey.PIG_VARIANT, StructuredDataKey.FROG_VARIANT, StructuredDataKey.HORSE_VARIANT,
-            StructuredDataKey.PAINTING_VARIANT, StructuredDataKey.LLAMA_VARIANT, StructuredDataKey.AXOLOTL_VARIANT, StructuredDataKey.CAT_VARIANT,
-            StructuredDataKey.CAT_COLLAR, StructuredDataKey.SHEEP_COLOR, StructuredDataKey.SHULKER_COLOR, StructuredDataKey.PROVIDES_TRIM_MATERIAL26_1,
-            StructuredDataKey.BREAK_SOUND, StructuredDataKey.COW_VARIANT, StructuredDataKey.CHICKEN_VARIANT26_1, StructuredDataKey.WOLF_SOUND_VARIANT,
-            StructuredDataKey.USE_EFFECTS, StructuredDataKey.MINIMUM_ATTACK_CHARGE, StructuredDataKey.DAMAGE_TYPE26_1, StructuredDataKey.PIERCING_WEAPON,
-            StructuredDataKey.KINETIC_WEAPON, StructuredDataKey.SWING_ANIMATION, StructuredDataKey.ZOMBIE_NAUTILUS_VARIANT26_1, StructuredDataKey.ADDITIONAL_TRADE_COST,
-            StructuredDataKey.DYE, StructuredDataKey.PIG_SOUND_VARIANT, StructuredDataKey.COW_SOUND_VARIANT, StructuredDataKey.CHICKEN_SOUND_VARIANT, StructuredDataKey.CAT_SOUND_VARIANT);
+        mappedTypes().structuredData.fill(this);
 
         tagRewriter.addEmptyTags(RegistryType.DAMAGE_TYPE, "damages_helmet", "bypasses_armor", "bypasses_shield", "bypasses_invulnerability", "bypasses_cooldown", "bypasses_effects",
             "bypasses_resistance", "bypasses_enchantments", "is_fire", "is_projectile", "witch_resistant_to", "is_explosion", "is_fall", "is_drowning", "is_freezing", "is_lightning", "no_anger",
@@ -340,6 +313,10 @@ public final class Protocol1_21_11To26_1 extends AbstractProtocol<ClientboundPac
             "burn_from_stepping", "panic_causes", "panic_environmental_causes", "mace_smash");
         tagRewriter.addEmptyTags(RegistryType.BANNER_PATTERN, "no_item_required", "pattern_item/flower", "pattern_item/creeper", "pattern_item/skull", "pattern_item/mojang",
             "pattern_item/globe", "pattern_item/piglin", "pattern_item/flow", "pattern_item/guster", "pattern_item/field_masoned", "pattern_item/bordure_indented");
+        registryDataRewriter.addEntries("cat_sound_variant", registryDataRewriter.entriesFromTag(MAPPINGS.catSoundVariants()));
+        registryDataRewriter.addEntries("cow_sound_variant", registryDataRewriter.entriesFromTag(MAPPINGS.cowSoundVariants()));
+        registryDataRewriter.addEntries("pig_sound_variant", registryDataRewriter.entriesFromTag(MAPPINGS.pigSoundVariants()));
+        registryDataRewriter.addEntries("chicken_sound_variant", registryDataRewriter.entriesFromTag(MAPPINGS.chickenSoundVariants()));
         super.onMappingDataLoaded();
     }
 

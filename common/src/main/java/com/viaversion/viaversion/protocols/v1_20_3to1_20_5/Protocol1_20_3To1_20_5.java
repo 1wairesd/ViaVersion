@@ -20,7 +20,6 @@ package com.viaversion.viaversion.protocols.v1_20_3to1_20_5;
 import com.viaversion.viaversion.api.connection.UserConnection;
 import com.viaversion.viaversion.api.minecraft.ProfileKey;
 import com.viaversion.viaversion.api.minecraft.RegistryType;
-import com.viaversion.viaversion.api.minecraft.data.StructuredDataKey;
 import com.viaversion.viaversion.api.minecraft.entities.EntityTypes1_20_5;
 import com.viaversion.viaversion.api.protocol.AbstractProtocol;
 import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
@@ -31,6 +30,7 @@ import com.viaversion.viaversion.api.type.Types;
 import com.viaversion.viaversion.api.type.types.chunk.ChunkType1_20_2;
 import com.viaversion.viaversion.api.type.types.misc.ParticleType;
 import com.viaversion.viaversion.api.type.types.version.VersionedTypes;
+import com.viaversion.viaversion.api.type.types.version.VersionedTypesHolder;
 import com.viaversion.viaversion.data.entity.EntityTrackerBase;
 import com.viaversion.viaversion.protocols.base.ClientboundLoginPackets;
 import com.viaversion.viaversion.protocols.base.ServerboundLoginPackets;
@@ -50,14 +50,16 @@ import com.viaversion.viaversion.protocols.v1_20_3to1_20_5.rewriter.BlockItemPac
 import com.viaversion.viaversion.protocols.v1_20_3to1_20_5.rewriter.ComponentRewriter1_20_5;
 import com.viaversion.viaversion.protocols.v1_20_3to1_20_5.rewriter.EntityPacketRewriter1_20_5;
 import com.viaversion.viaversion.protocols.v1_20_3to1_20_5.rewriter.ParticleRewriter1_20_5;
+import com.viaversion.viaversion.connection.ProtocolStorablesBase;
 import com.viaversion.viaversion.protocols.v1_20_3to1_20_5.storage.AcknowledgedMessagesStorage;
-import com.viaversion.viaversion.protocols.v1_20_3to1_20_5.storage.ArmorTrimStorage;
+import com.viaversion.viaversion.protocols.v1_20_3to1_20_5.storage.BlockTags;
+import com.viaversion.viaversion.protocols.v1_20_3to1_20_5.storage.ProtocolStorables1_20_5;
 import com.viaversion.viaversion.protocols.v1_20_3to1_20_5.storage.ScoreboardTeamStorage;
-import com.viaversion.viaversion.protocols.v1_20_3to1_20_5.storage.TagKeys;
 import com.viaversion.viaversion.protocols.v1_20to1_20_2.packet.ServerboundConfigurationPackets1_20_2;
 import com.viaversion.viaversion.rewriter.BlockRewriter;
 import com.viaversion.viaversion.rewriter.TagRewriter;
 import com.viaversion.viaversion.rewriter.text.JsonNBTComponentRewriter;
+import com.viaversion.viaversion.util.Limit;
 import com.viaversion.viaversion.util.ProtocolLogger;
 import java.util.BitSet;
 import java.util.HashSet;
@@ -82,7 +84,8 @@ public final class Protocol1_20_3To1_20_5 extends AbstractProtocol<ClientboundPa
         public void handleGeneric(final PacketWrapper wrapper) {
             super.handleGeneric(wrapper);
             wrapper.resetReader();
-            wrapper.user().put(new TagKeys(wrapper));
+            final ProtocolStorables1_20_5 storables = wrapper.user().storables(Protocol1_20_3To1_20_5.this);
+            storables.setBlockTags(new BlockTags(wrapper));
         }
     };
     private final ComponentRewriter1_20_5<ClientboundPacket1_20_3> componentRewriter = new ComponentRewriter1_20_5<>(this, VersionedTypes.V1_20_5.structuredData);
@@ -96,7 +99,7 @@ public final class Protocol1_20_3To1_20_5 extends AbstractProtocol<ClientboundPa
     protected void registerPackets() {
         super.registerPackets();
 
-        registerClientbound(State.LOGIN, ClientboundLoginPackets.HELLO, wrapper -> {
+        registerClientbound(State.LOGIN, ClientboundLoginPackets.KEY, wrapper -> {
             wrapper.passthrough(Types.STRING); // Server ID
             wrapper.passthrough(Types.BYTE_ARRAY_PRIMITIVE); // Public key
             wrapper.passthrough(Types.BYTE_ARRAY_PRIMITIVE); // Challenge
@@ -109,7 +112,8 @@ public final class Protocol1_20_3To1_20_5 extends AbstractProtocol<ClientboundPa
 
             // Moved to join game
             final boolean enforcesSecureChat = wrapper.read(Types.BOOLEAN);
-            final AcknowledgedMessagesStorage storage = wrapper.user().get(AcknowledgedMessagesStorage.class);
+            final ProtocolStorables1_20_5 storables = wrapper.user().storables(this);
+            final AcknowledgedMessagesStorage storage = storables.acknowledgedMessages();
             storage.setSecureChatEnforced(enforcesSecureChat);
             if (enforcesSecureChat) {
                 // Only send the chat session to the server if we know that it is required
@@ -119,9 +123,11 @@ public final class Protocol1_20_3To1_20_5 extends AbstractProtocol<ClientboundPa
 
         registerServerbound(ServerboundPackets1_20_5.CHAT, wrapper -> {
             wrapper.passthrough(Types.STRING); // Message
-            wrapper.passthrough(Types.LONG); // Timestamp
+            final long timestamp = wrapper.passthrough(Types.LONG);
 
-            final AcknowledgedMessagesStorage storage = wrapper.user().get(AcknowledgedMessagesStorage.class);
+            final ProtocolStorables1_20_5 storables = wrapper.user().storables(this);
+            final AcknowledgedMessagesStorage storage = storables.acknowledgedMessages();
+            storage.setLastTimestamp(timestamp);
             final long salt = wrapper.read(Types.LONG);
             final byte[] signature = wrapper.read(Types.OPTIONAL_SIGNATURE_BYTES);
             if (storage.isSecureChatEnforced()) {
@@ -138,12 +144,14 @@ public final class Protocol1_20_3To1_20_5 extends AbstractProtocol<ClientboundPa
         });
         registerServerbound(ServerboundPackets1_20_5.CHAT_COMMAND_SIGNED, ServerboundPackets1_20_3.CHAT_COMMAND, wrapper -> {
             wrapper.passthrough(Types.STRING); // Command
-            wrapper.passthrough(Types.LONG); // Timestamp
+            final long timestamp = wrapper.passthrough(Types.LONG);
 
             // See above, strip signatures if we can to prevent verification of possibly bad signatures
-            final AcknowledgedMessagesStorage storage = wrapper.user().get(AcknowledgedMessagesStorage.class);
+            final ProtocolStorables1_20_5 storables = wrapper.user().storables(this);
+            final AcknowledgedMessagesStorage storage = storables.acknowledgedMessages();
+            storage.setLastTimestamp(timestamp);
             final long salt = wrapper.read(Types.LONG);
-            final int signatures = wrapper.read(Types.VAR_INT);
+            final int signatures = Limit.max(wrapper.read(Types.VAR_INT), 8);
             if (storage.isSecureChatEnforced()) {
                 wrapper.write(Types.LONG, salt);
                 wrapper.write(Types.VAR_INT, signatures);
@@ -165,7 +173,8 @@ public final class Protocol1_20_3To1_20_5 extends AbstractProtocol<ClientboundPa
         });
         registerServerbound(ServerboundPackets1_20_5.CHAT_ACK, wrapper -> {
             final int offset = wrapper.read(Types.VAR_INT);
-            final int fixedOffset = wrapper.user().get(AcknowledgedMessagesStorage.class).accumulateAckCount(offset);
+            final ProtocolStorables1_20_5 storables = wrapper.user().storables(this);
+            final int fixedOffset = storables.acknowledgedMessages().accumulateAckCount(offset);
             if (fixedOffset > 0) {
                 wrapper.write(Types.VAR_INT, fixedOffset);
             } else {
@@ -175,16 +184,21 @@ public final class Protocol1_20_3To1_20_5 extends AbstractProtocol<ClientboundPa
         registerServerbound(ServerboundPackets1_20_5.CHAT_COMMAND, wrapper -> {
             wrapper.passthrough(Types.STRING); // Command
 
-            wrapper.write(Types.LONG, System.currentTimeMillis()); // Timestamp
+            // Reuse the client's last timestamp to prevent kicks when the client's time is out of sync.
+            // 1.19-1.19.2 servers may consider it expired, but such is life. Other versions are ok with this since the command is unsigned
+            final ProtocolStorables1_20_5 storables = wrapper.user().storables(this);
+            final AcknowledgedMessagesStorage storage = storables.acknowledgedMessages();
+            wrapper.write(Types.LONG, storage.lastTimestamp()); // Timestamp
             wrapper.write(Types.LONG, 0L); // Salt
             wrapper.write(Types.VAR_INT, 0); // No signatures
 
-            writeSpoofedChatAck(wrapper, wrapper.user().get(AcknowledgedMessagesStorage.class));
+            writeSpoofedChatAck(wrapper, storage);
         });
         registerServerbound(ServerboundPackets1_20_5.CHAT_SESSION_UPDATE, wrapper -> {
             // Delay this until we know whether the server enforces secure chat
             // The server sends this info in SERVER_DATA, but the client already sends this after receiving the game login
-            final AcknowledgedMessagesStorage storage = wrapper.user().get(AcknowledgedMessagesStorage.class);
+            final ProtocolStorables1_20_5 storables = wrapper.user().storables(this);
+            final AcknowledgedMessagesStorage storage = storables.acknowledgedMessages();
             if (storage.secureChatEnforced() != null && storage.secureChatEnforced()) {
                 // We already know that secure chat is enforced, let it through
                 return;
@@ -197,7 +211,10 @@ public final class Protocol1_20_3To1_20_5 extends AbstractProtocol<ClientboundPa
             wrapper.cancel();
         });
 
-        appendClientbound(ClientboundPackets1_20_3.START_CONFIGURATION, wrapper -> wrapper.user().put(new AcknowledgedMessagesStorage()));
+        appendClientbound(ClientboundPackets1_20_3.START_CONFIGURATION, wrapper -> {
+            final ProtocolStorables1_20_5 storables = wrapper.user().storables(this);
+            storables.setAcknowledgedMessages(new AcknowledgedMessagesStorage());
+        });
 
         registerClientbound(State.LOGIN, ClientboundLoginPackets.LOGIN_FINISHED, wrapper -> {
             wrapper.passthrough(Types.UUID); // UUID
@@ -207,7 +224,8 @@ public final class Protocol1_20_3To1_20_5 extends AbstractProtocol<ClientboundPa
         });
 
         replaceClientbound(ClientboundPackets1_20_3.SET_PLAYER_TEAM, wrapper -> {
-            final ScoreboardTeamStorage storage = wrapper.user().get(ScoreboardTeamStorage.class);
+            final ProtocolStorables1_20_5 storables = wrapper.user().storables(this);
+            final ScoreboardTeamStorage storage = storables.scoreboardTeams();
 
             final String teamName = wrapper.passthrough(Types.STRING);
             final byte action = wrapper.passthrough(Types.BYTE);
@@ -257,7 +275,7 @@ public final class Protocol1_20_3To1_20_5 extends AbstractProtocol<ClientboundPa
         cancelServerbound(ServerboundConfigurationPackets1_20_5.COOKIE_RESPONSE);
         cancelServerbound(ServerboundConfigurationPackets1_20_5.SELECT_KNOWN_PACKS);
         cancelServerbound(ServerboundPackets1_20_5.COOKIE_RESPONSE);
-        cancelServerbound(ServerboundPackets1_20_5.DEBUG_SAMPLE_SUBSCRIPTION);
+        cancelServerbound(ServerboundPackets1_20_5.DEBUG_SUBSCRIPTION_REQUEST);
     }
 
     private void fixChatAck(final PacketWrapper wrapper, final AcknowledgedMessagesStorage storage) {
@@ -279,27 +297,7 @@ public final class Protocol1_20_3To1_20_5 extends AbstractProtocol<ClientboundPa
     protected void onMappingDataLoaded() {
         EntityTypes1_20_5.initialize(this);
         ParticleType.Fillers.fill1_20_5(this, VersionedTypes.V1_20_5.particle);
-        VersionedTypes.V1_20_5.structuredData.filler(this)
-            .add(StructuredDataKey.CUSTOM_DATA).add(StructuredDataKey.MAX_STACK_SIZE).add(StructuredDataKey.MAX_DAMAGE)
-            .add(StructuredDataKey.DAMAGE).add(StructuredDataKey.UNBREAKABLE1_20_5).add(StructuredDataKey.RARITY)
-            .add(StructuredDataKey.HIDE_TOOLTIP).add(StructuredDataKey.FOOD1_20_5).add(StructuredDataKey.FIRE_RESISTANT)
-            .add(StructuredDataKey.CUSTOM_NAME).add(StructuredDataKey.LORE).add(StructuredDataKey.ENCHANTMENTS1_20_5)
-            .add(StructuredDataKey.CAN_PLACE_ON1_20_5).add(StructuredDataKey.CAN_BREAK1_20_5).add(StructuredDataKey.ATTRIBUTE_MODIFIERS1_20_5)
-            .add(StructuredDataKey.CUSTOM_MODEL_DATA1_20_5).add(StructuredDataKey.HIDE_ADDITIONAL_TOOLTIP).add(StructuredDataKey.REPAIR_COST)
-            .add(StructuredDataKey.CREATIVE_SLOT_LOCK).add(StructuredDataKey.ENCHANTMENT_GLINT_OVERRIDE).add(StructuredDataKey.INTANGIBLE_PROJECTILE)
-            .add(StructuredDataKey.STORED_ENCHANTMENTS1_20_5).add(StructuredDataKey.DYED_COLOR1_20_5).add(StructuredDataKey.MAP_COLOR)
-            .add(StructuredDataKey.MAP_ID).add(StructuredDataKey.MAP_DECORATIONS).add(StructuredDataKey.MAP_POST_PROCESSING)
-            .add(StructuredDataKey.POTION_CONTENTS1_20_5)
-            .add(StructuredDataKey.SUSPICIOUS_STEW_EFFECTS).add(StructuredDataKey.WRITABLE_BOOK_CONTENT).add(StructuredDataKey.WRITTEN_BOOK_CONTENT)
-            .add(StructuredDataKey.TRIM1_20_5).add(StructuredDataKey.DEBUG_STICK_STATE).add(StructuredDataKey.ENTITY_DATA1_20_5)
-            .add(StructuredDataKey.BUCKET_ENTITY_DATA).add(StructuredDataKey.BLOCK_ENTITY_DATA1_20_5).add(StructuredDataKey.INSTRUMENT1_20_5)
-            .add(StructuredDataKey.RECIPES).add(StructuredDataKey.LODESTONE_TRACKER).add(StructuredDataKey.FIREWORK_EXPLOSION)
-            .add(StructuredDataKey.FIREWORKS).add(StructuredDataKey.PROFILE1_20_5).add(StructuredDataKey.NOTE_BLOCK_SOUND)
-            .add(StructuredDataKey.BANNER_PATTERNS).add(StructuredDataKey.BASE_COLOR).add(StructuredDataKey.POT_DECORATIONS)
-            .add(StructuredDataKey.BLOCK_STATE).add(StructuredDataKey.BEES1_20_5)
-            .add(StructuredDataKey.LOCK1_20_5).add(StructuredDataKey.CONTAINER_LOOT).add(StructuredDataKey.TOOL1_20_5)
-            .add(StructuredDataKey.ITEM_NAME).add(StructuredDataKey.OMINOUS_BOTTLE_AMPLIFIER)
-            .add(VersionedTypes.V1_20_5.structuredDataKeys().keys());
+        VersionedTypes.V1_20_5.structuredData.fill(this);
 
         tagRewriter.renameTag(RegistryType.ITEM, "minecraft:axolotl_tempt_items", "minecraft:axolotl_food");
         tagRewriter.removeTag(RegistryType.ITEM, "minecraft:tools");
@@ -312,9 +310,13 @@ public final class Protocol1_20_3To1_20_5 extends AbstractProtocol<ClientboundPa
     @Override
     public void init(final UserConnection connection) {
         addEntityTracker(connection, new EntityTrackerBase(connection, EntityTypes1_20_5.PLAYER));
-        connection.put(new AcknowledgedMessagesStorage());
-        connection.put(new ArmorTrimStorage());
-        connection.put(new ScoreboardTeamStorage());
+        final ProtocolStorables1_20_5 storables = connection.storables(this);
+        connection.put(storables.armorTrims());
+    }
+
+    @Override
+    public ProtocolStorablesBase createStorables() {
+        return new ProtocolStorables1_20_5();
     }
 
     @Override
@@ -354,6 +356,11 @@ public final class Protocol1_20_3To1_20_5 extends AbstractProtocol<ClientboundPa
 
     public JsonNBTComponentRewriter<ClientboundPacket1_20_3> getComponentRewriter() {
         return componentRewriter;
+    }
+
+    @Override
+    public VersionedTypesHolder mappedTypes() {
+        return VersionedTypes.V1_20_5;
     }
 
     @Override

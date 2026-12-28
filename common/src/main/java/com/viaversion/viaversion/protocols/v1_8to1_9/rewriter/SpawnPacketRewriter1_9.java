@@ -18,6 +18,7 @@
 package com.viaversion.viaversion.protocols.v1_8to1_9.rewriter;
 
 import com.viaversion.viaversion.api.data.entity.EntityTracker;
+import com.viaversion.viaversion.api.minecraft.Vector3d;
 import com.viaversion.viaversion.api.minecraft.entities.EntityType;
 import com.viaversion.viaversion.api.minecraft.entities.EntityTypes1_8;
 import com.viaversion.viaversion.api.minecraft.entities.EntityTypes1_9;
@@ -52,7 +53,7 @@ public class SpawnPacketRewriter1_9 {
 
                 handler(wrapper -> {
                     int entityID = wrapper.get(Types.VAR_INT, 0);
-                    EntityTracker1_9 tracker = wrapper.user().getEntityTracker(Protocol1_8To1_9.class);
+                    EntityTracker1_9 tracker = wrapper.user().getEntityTracker(protocol);
                     wrapper.write(Types.UUID, tracker.getEntityUUID(entityID)); // 1 - UUID
                 });
                 map(Types.BYTE); // 2 - Type
@@ -71,11 +72,17 @@ public class SpawnPacketRewriter1_9 {
                     int entityID = wrapper.get(Types.VAR_INT, 0);
                     int typeID = wrapper.get(Types.BYTE, 0);
                     int data = wrapper.get(Types.INT, 0);
-                    EntityTracker1_9 tracker = wrapper.user().getEntityTracker(Protocol1_8To1_9.class);
+                    EntityTracker1_9 tracker = wrapper.user().getEntityTracker(protocol);
 
                     EntityType entityType = EntityTypes1_9.ObjectType.getEntityType(typeID, data);
                     if (entityType != null) {
                         tracker.addEntity(entityID, entityType);
+                    }
+
+                    if (entityType == EntityTypes1_9.EntityType.BOAT) {
+                        // Boats now face along their yaw like other entities instead of 90 degrees to the left
+                        final byte yaw = wrapper.get(Types.BYTE, 2);
+                        wrapper.set(Types.BYTE, 2, (byte) (yaw + 64));
                     }
                 });
 
@@ -97,27 +104,30 @@ public class SpawnPacketRewriter1_9 {
                     wrapper.write(Types.SHORT, vZ);
                 });
 
-                // Handle potions
+                // Handle arrows and potions
                 handler(wrapper -> {
                     final int entityID = wrapper.get(Types.VAR_INT, 0);
                     final int data = wrapper.get(Types.INT, 0);
 
                     int typeID = wrapper.get(Types.BYTE, 0);
-                    if (EntityTypes1_8.ObjectType.findById(typeID, data) == EntityTypes1_8.ObjectType.POTION) {
+                    final EntityTypes1_8.ObjectType objectType = EntityTypes1_8.ObjectType.findById(typeID, data);
+                    if (objectType == EntityTypes1_8.ObjectType.TIPPED_ARROW) {
+                        // 1.9 sends the shooter id + 1
+                        wrapper.set(Types.INT, 0, data + 1);
+                    } else if (objectType == EntityTypes1_8.ObjectType.POTION) {
                         // Convert this to entity data, woo!
                         PacketWrapper entityDataPacket = wrapper.create(ClientboundPackets1_9.SET_ENTITY_DATA, wrapper1 -> {
                             wrapper1.write(Types.VAR_INT, entityID);
                             List<EntityData> entityData = new ArrayList<>();
                             Item item = new DataItem(373, (byte) 1, (short) data, null); // Potion
-                            protocol.getItemRewriter().handleItemToClient(wrapper.user(), item); // Rewrite so that it gets the right nbt
+                            protocol.getItemRewriter().handleItemToClient(wrapper.user(), item);
                             EntityData potion = new EntityData(6, EntityDataTypes1_9.ITEM, item); // Would be 5, except Vanilla uses the wrong entity class when registering
                             entityData.add(potion);
                             wrapper1.write(Types.ENTITY_DATA_LIST1_9, entityData);
                         });
-                        // Fix packet order
-                        wrapper.send(Protocol1_8To1_9.class);
-                        entityDataPacket.send(Protocol1_8To1_9.class);
-                        wrapper.cancel();
+                        wrapper.set(Types.INT, 0, 0);
+
+                        entityDataPacket.sendAfter(wrapper, Protocol1_8To1_9.class);
                     }
                 });
             }
@@ -131,7 +141,7 @@ public class SpawnPacketRewriter1_9 {
                 // Parse this info
                 handler(wrapper -> {
                     int entityID = wrapper.get(Types.VAR_INT, 0);
-                    EntityTracker1_9 tracker = wrapper.user().getEntityTracker(Protocol1_8To1_9.class);
+                    EntityTracker1_9 tracker = wrapper.user().getEntityTracker(protocol);
                     tracker.addEntity(entityID, EntityTypes1_9.EntityType.EXPERIENCE_ORB);
                 });
 
@@ -152,7 +162,7 @@ public class SpawnPacketRewriter1_9 {
                 handler(wrapper -> {
                     // Currently only lightning uses this
                     int entityID = wrapper.get(Types.VAR_INT, 0);
-                    EntityTracker1_9 tracker = wrapper.user().getEntityTracker(Protocol1_8To1_9.class);
+                    EntityTracker1_9 tracker = wrapper.user().getEntityTracker(protocol);
                     tracker.addEntity(entityID, EntityTypes1_9.EntityType.LIGHTNING_BOLT);
                 });
 
@@ -169,7 +179,7 @@ public class SpawnPacketRewriter1_9 {
 
                 handler(wrapper -> {
                     int entityID = wrapper.get(Types.VAR_INT, 0);
-                    EntityTracker1_9 tracker = wrapper.user().getEntityTracker(Protocol1_8To1_9.class);
+                    EntityTracker1_9 tracker = wrapper.user().getEntityTracker(protocol);
                     wrapper.write(Types.UUID, tracker.getEntityUUID(entityID)); // 1 - UUID
                 });
                 map(Types.UNSIGNED_BYTE); // 2 - Type
@@ -178,7 +188,7 @@ public class SpawnPacketRewriter1_9 {
                 handler(wrapper -> {
                     int entityID = wrapper.get(Types.VAR_INT, 0);
                     int typeID = wrapper.get(Types.UNSIGNED_BYTE, 0);
-                    EntityTracker1_9 tracker = wrapper.user().getEntityTracker(Protocol1_8To1_9.class);
+                    EntityTracker1_9 tracker = wrapper.user().getEntityTracker(protocol);
 
                     EntityType entityType = EntityTypes1_9.EntityType.findById(typeID);
                     if (entityType != null) {
@@ -198,11 +208,22 @@ public class SpawnPacketRewriter1_9 {
                 map(Types.SHORT); // 10 - Velocity Y
                 map(Types.SHORT); // 11 - Velocity Z
 
+                // Has to happen before the entity data is handled, which may create the boss bar
+                handler(wrapper -> {
+                    final int entityId = wrapper.get(Types.VAR_INT, 0);
+                    final double x = wrapper.get(Types.DOUBLE, 0);
+                    final double y = wrapper.get(Types.DOUBLE, 1);
+                    final double z = wrapper.get(Types.DOUBLE, 2);
+
+                    final EntityTracker1_9 tracker = wrapper.user().getEntityTracker(protocol);
+                    tracker.setBossPosition(entityId, new Vector3d(x, y, z));
+                });
+
                 map(Types.ENTITY_DATA_LIST1_8, Types.ENTITY_DATA_LIST1_9);
                 handler(wrapper -> {
                     List<EntityData> entityDataList = wrapper.get(Types.ENTITY_DATA_LIST1_9, 0);
                     int entityId = wrapper.get(Types.VAR_INT, 0);
-                    EntityTracker1_9 tracker = wrapper.user().getEntityTracker(Protocol1_8To1_9.class);
+                    EntityTracker1_9 tracker = wrapper.user().getEntityTracker(protocol);
                     if (tracker.hasEntity(entityId)) {
                         protocol.getEntityRewriter().handleEntityData(entityId, entityDataList, wrapper.user());
                     } else {
@@ -214,8 +235,13 @@ public class SpawnPacketRewriter1_9 {
                 handler(wrapper -> {
                     List<EntityData> entityDataList = wrapper.get(Types.ENTITY_DATA_LIST1_9, 0);
                     int entityID = wrapper.get(Types.VAR_INT, 0);
-                    EntityTracker1_9 tracker = wrapper.user().getEntityTracker(Protocol1_8To1_9.class);
+                    EntityTracker1_9 tracker = wrapper.user().getEntityTracker(protocol);
                     tracker.handleEntityData(entityID, entityDataList);
+
+                    // dragon default phase on 1.9+ is 10 (hovering), so we set it to match the only phase 1.8 had, which was 0 (circling)
+                    if (tracker.entityType(entityID) == EntityTypes1_9.EntityType.ENDER_DRAGON) {
+                        entityDataList.add(new EntityData(11, EntityDataTypes1_9.VAR_INT, 0)); // 11 = dragon phase id
+                    }
                 });
             }
         });
@@ -228,12 +254,12 @@ public class SpawnPacketRewriter1_9 {
                 // Parse this info
                 handler(wrapper -> {
                     int entityID = wrapper.get(Types.VAR_INT, 0);
-                    EntityTracker1_9 tracker = wrapper.user().getEntityTracker(Protocol1_8To1_9.class);
+                    EntityTracker1_9 tracker = wrapper.user().getEntityTracker(protocol);
                     tracker.addEntity(entityID, EntityTypes1_9.EntityType.PAINTING);
                 });
                 handler(wrapper -> {
                     int entityID = wrapper.get(Types.VAR_INT, 0);
-                    EntityTracker1_9 tracker = wrapper.user().getEntityTracker(Protocol1_8To1_9.class);
+                    EntityTracker1_9 tracker = wrapper.user().getEntityTracker(protocol);
                     wrapper.write(Types.UUID, tracker.getEntityUUID(entityID)); // 1 - UUID
                 });
 
@@ -252,7 +278,7 @@ public class SpawnPacketRewriter1_9 {
                 // Parse this info
                 handler(wrapper -> {
                     int entityID = wrapper.get(Types.VAR_INT, 0);
-                    EntityTracker1_9 tracker = wrapper.user().getEntityTracker(Protocol1_8To1_9.class);
+                    EntityTracker1_9 tracker = wrapper.user().getEntityTracker(protocol);
                     tracker.addEntity(entityID, EntityTypes1_9.EntityType.PLAYER);
                 });
 
@@ -280,7 +306,7 @@ public class SpawnPacketRewriter1_9 {
                 handler(wrapper -> {
                     List<EntityData> entityDataList = wrapper.get(Types.ENTITY_DATA_LIST1_9, 0);
                     int entityId = wrapper.get(Types.VAR_INT, 0);
-                    EntityTracker1_9 tracker = wrapper.user().getEntityTracker(Protocol1_8To1_9.class);
+                    EntityTracker1_9 tracker = wrapper.user().getEntityTracker(protocol);
                     if (tracker.hasEntity(entityId)) {
                         protocol.getEntityRewriter().handleEntityData(entityId, entityDataList, wrapper.user());
                     } else {
@@ -293,7 +319,7 @@ public class SpawnPacketRewriter1_9 {
                 handler(wrapper -> {
                     List<EntityData> entityDataList = wrapper.get(Types.ENTITY_DATA_LIST1_9, 0);
                     int entityID = wrapper.get(Types.VAR_INT, 0);
-                    EntityTracker1_9 tracker = wrapper.user().getEntityTracker(Protocol1_8To1_9.class);
+                    EntityTracker1_9 tracker = wrapper.user().getEntityTracker(protocol);
                     tracker.handleEntityData(entityID, entityDataList);
                 });
             }
@@ -307,7 +333,7 @@ public class SpawnPacketRewriter1_9 {
 
                 handler(wrapper -> {
                     int[] entities = wrapper.get(Types.VAR_INT_ARRAY_PRIMITIVE, 0);
-                    EntityTracker tracker = wrapper.user().getEntityTracker(Protocol1_8To1_9.class);
+                    EntityTracker tracker = wrapper.user().getEntityTracker(protocol);
                     for (int entity : entities) {
                         // EntityTracker
                         tracker.removeEntity(entity);

@@ -161,6 +161,12 @@ public interface MappingData {
 
     @Nullable Mappings getPaintingMappings();
 
+    @Nullable Mappings getFluidMappings();
+
+    @Nullable Mappings getMobEffectMappings();
+
+    @Nullable Mappings getPotionMappings();
+
     @Nullable FullMappings getBlockEntityMappings();
 
     @Nullable FullMappings getAttributeMappings();
@@ -190,6 +196,10 @@ public interface MappingData {
      * @return set of changed block ids, or null if not tracked/none are present
      */
     @Nullable IntSet changedBlocks();
+
+    default boolean hasBlockChanged(final int blockId) {
+        return changedBlocks() != null && changedBlocks().contains(blockId);
+    }
 
     @Nullable Set<String> changedEnvironmentAttributes();
 

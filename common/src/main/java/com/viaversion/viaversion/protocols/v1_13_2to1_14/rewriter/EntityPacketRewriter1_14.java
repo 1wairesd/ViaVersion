@@ -19,7 +19,6 @@ package com.viaversion.viaversion.protocols.v1_13_2to1_14.rewriter;
 
 import com.viaversion.viaversion.api.Via;
 import com.viaversion.viaversion.api.minecraft.BlockPosition;
-import com.viaversion.viaversion.api.minecraft.ClientWorld;
 import com.viaversion.viaversion.api.minecraft.VillagerData;
 import com.viaversion.viaversion.api.minecraft.entities.EntityType;
 import com.viaversion.viaversion.api.minecraft.entities.EntityTypes1_13;
@@ -28,7 +27,9 @@ import com.viaversion.viaversion.api.minecraft.entitydata.EntityData;
 import com.viaversion.viaversion.api.minecraft.item.DataItem;
 import com.viaversion.viaversion.api.minecraft.item.Item;
 import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
+import com.viaversion.viaversion.api.protocol.remapper.PacketHandler;
 import com.viaversion.viaversion.api.protocol.remapper.PacketHandlers;
+import com.viaversion.viaversion.api.protocol.version.ProtocolVersion;
 import com.viaversion.viaversion.api.type.Types;
 import com.viaversion.viaversion.api.type.types.version.Types1_13_2;
 import com.viaversion.viaversion.api.type.types.version.Types1_14;
@@ -96,51 +97,36 @@ public class EntityPacketRewriter1_14 extends EntityRewriter<ClientboundPackets1
                         if (type1_14.isOrHasParent(EntityTypes1_14.ABSTRACT_ARROW)) {
                             wrapper.set(Types.INT, 0, data - 1);
                         }
-                        // send velocity in separate packet, 1.14 is now ignoring the velocity
-                        PacketWrapper velocity = wrapper.create(ClientboundPackets1_14.SET_ENTITY_MOTION);
-                        velocity.write(Types.VAR_INT, entityId);
-                        velocity.write(Types.SHORT, wrapper.get(Types.SHORT, 0));
-                        velocity.write(Types.SHORT, wrapper.get(Types.SHORT, 1));
-                        velocity.write(Types.SHORT, wrapper.get(Types.SHORT, 2));
-                        velocity.scheduleSend(Protocol1_13_2To1_14.class);
+                        // Send velocity in a separate packet, 1.14 up to 1.21.4 ignore the velocity of the spawn packet
+                        if (wrapper.user().getProtocolInfo().protocolVersion().olderThan(ProtocolVersion.v1_21_5)) {
+                            PacketWrapper velocity = wrapper.create(ClientboundPackets1_14.SET_ENTITY_MOTION);
+                            velocity.write(Types.VAR_INT, entityId);
+                            velocity.write(Types.SHORT, wrapper.get(Types.SHORT, 0));
+                            velocity.write(Types.SHORT, wrapper.get(Types.SHORT, 1));
+                            velocity.write(Types.SHORT, wrapper.get(Types.SHORT, 2));
+                            velocity.sendAfter(wrapper, Protocol1_13_2To1_14.class);
+                        }
                     }
 
                     // Register Type ID
-                    wrapper.user().getEntityTracker(Protocol1_13_2To1_14.class).addEntity(entityId, type1_14);
+                    wrapper.user().getEntityTracker(protocol).addEntity(entityId, type1_14);
 
                     wrapper.set(Types.VAR_INT, 1, typeId);
                 });
             }
         });
 
-        protocol.registerClientbound(ClientboundPackets1_13.ADD_MOB, new PacketHandlers() {
-            @Override
-            public void register() {
-                map(Types.VAR_INT); // 0 - Entity ID
-                map(Types.UUID); // 1 - Entity UUID
-                map(Types.VAR_INT); // 2 - Entity Type
-                map(Types.DOUBLE); // 3 - X
-                map(Types.DOUBLE); // 4 - Y
-                map(Types.DOUBLE); // 5 - Z
-                map(Types.BYTE); // 6 - Yaw
-                map(Types.BYTE); // 7 - Pitch
-                map(Types.BYTE); // 8 - Head Pitch
-                map(Types.SHORT); // 9 - Velocity X
-                map(Types.SHORT); // 10 - Velocity Y
-                map(Types.SHORT); // 11 - Velocity Z
-                map(Types1_13_2.ENTITY_DATA_LIST, Types1_14.ENTITY_DATA_LIST); // 12 - Entity data
-
-                handler(wrapper -> {
-                    int entityType = wrapper.get(Types.VAR_INT, 1);
-                    if (EntityTypes1_13.EntityType.findById(entityType) == null) {
-                        // <= 1.13.2 will ignore unknown entity types, 1.14+ will spawn a pig as default
-                        wrapper.cancel();
-                        return;
-                    }
-
-                    trackerAndRewriterHandler(Types1_14.ENTITY_DATA_LIST).handle(wrapper);
-                });
+        final PacketHandler mobTrackerHandler = trackerAndRewriterHandler(Types1_14.ENTITY_DATA_LIST);
+        registerLegacyAddMob(ClientboundPackets1_13.ADD_MOB, Types1_13_2.ENTITY_DATA_LIST, Types1_14.ENTITY_DATA_LIST);
+        protocol.appendClientbound(ClientboundPackets1_13.ADD_MOB, wrapper -> {
+            int entityType = wrapper.get(Types.VAR_INT, 1);
+            if (EntityTypes1_13.EntityType.findById(entityType) == null) {
+                // <= 1.13.2 will ignore unknown entity types, 1.14+ will spawn a pig as default
+                wrapper.cancel();
+                return;
             }
+
+            mobTrackerHandler.handle(wrapper);
         });
 
         protocol.registerClientbound(ClientboundPackets1_13.ADD_PAINTING, new PacketHandlers() {
@@ -155,19 +141,15 @@ public class EntityPacketRewriter1_14 extends EntityRewriter<ClientboundPackets1
             }
         });
 
-        protocol.registerClientbound(ClientboundPackets1_13.ADD_PLAYER, new PacketHandlers() {
+        registerLegacyAddPlayer(ClientboundPackets1_13.ADD_PLAYER, Types1_13_2.ENTITY_DATA_LIST, Types1_14.ENTITY_DATA_LIST);
+        protocol.appendClientbound(ClientboundPackets1_13.ADD_PLAYER, new PacketHandlers() {
             @Override
-            public void register() {
-                map(Types.VAR_INT); // 0 - Entity ID
-                map(Types.UUID); // 1 - Player UUID
-                map(Types.DOUBLE); // 2 - X
-                map(Types.DOUBLE); // 3 - Y
-                map(Types.DOUBLE); // 4 - Z
-                map(Types.BYTE); // 5 - Yaw
-                map(Types.BYTE); // 6 - Pitch
-                map(Types1_13_2.ENTITY_DATA_LIST, Types1_14.ENTITY_DATA_LIST); // 7 - Entity data
-
+            protected void register() {
                 handler(trackerAndRewriterHandler(Types1_14.ENTITY_DATA_LIST, EntityTypes1_14.PLAYER));
+                handler(wrapper -> {
+                    EntityTracker1_14 tracker = wrapper.user().getEntityTracker(protocol);
+                    tracker.removeDying(wrapper.get(Types.VAR_INT, 0));
+                });
             }
         });
 
@@ -178,7 +160,7 @@ public class EntityPacketRewriter1_14 extends EntityRewriter<ClientboundPackets1
                 handler(wrapper -> {
                     short animation = wrapper.passthrough(Types.UNSIGNED_BYTE);
                     if (animation == 2) {  //Leave bed
-                        EntityTracker1_14 tracker = wrapper.user().getEntityTracker(Protocol1_13_2To1_14.class);
+                        EntityTracker1_14 tracker = wrapper.user().getEntityTracker(protocol);
                         int entityId = wrapper.get(Types.VAR_INT, 0);
                         tracker.setSleeping(entityId, false);
 
@@ -202,12 +184,7 @@ public class EntityPacketRewriter1_14 extends EntityRewriter<ClientboundPackets1
                 map(Types.INT); // 0 - Entity ID
                 map(Types.UNSIGNED_BYTE); // 1 - Gamemode
                 map(Types.INT); // 2 - Dimension
-                handler(wrapper -> {
-                    // Store the player
-                    ClientWorld clientChunks = wrapper.user().getClientWorld(Protocol1_13_2To1_14.class);
-                    int dimensionId = wrapper.get(Types.INT, 1);
-                    clientChunks.setEnvironment(dimensionId);
-                });
+                handler(clientWorldTrackerHandler(1, false));
                 handler(playerTrackerHandler());
                 handler(wrapper -> {
                     short difficulty = wrapper.read(Types.UNSIGNED_BYTE); // 19w11a removed difficulty from join game
@@ -221,14 +198,8 @@ public class EntityPacketRewriter1_14 extends EntityRewriter<ClientboundPackets1
 
                     wrapper.write(Types.VAR_INT, WorldPacketRewriter1_14.SERVERSIDE_VIEW_DISTANCE);  // Serverside view distance, added in 19w13a
                 });
-                handler(wrapper -> {
-                    // Manually send the packet
-                    wrapper.send(Protocol1_13_2To1_14.class);
-                    wrapper.cancel();
-
-                    // View distance has to be sent after the join packet
-                    WorldPacketRewriter1_14.sendViewDistancePacket(wrapper.user());
-                });
+                // View distance has to be sent after the join packet
+                handler(WorldPacketRewriter1_14::sendViewDistancePacketAfter);
             }
         });
 
@@ -237,7 +208,7 @@ public class EntityPacketRewriter1_14 extends EntityRewriter<ClientboundPackets1
             public void register() {
                 map(Types.VAR_INT);
                 handler(wrapper -> {
-                    EntityTracker1_14 tracker = wrapper.user().getEntityTracker(Protocol1_13_2To1_14.class);
+                    EntityTracker1_14 tracker = wrapper.user().getEntityTracker(protocol);
                     int entityId = wrapper.get(Types.VAR_INT, 0);
                     tracker.setSleeping(entityId, true);
 
@@ -253,6 +224,25 @@ public class EntityPacketRewriter1_14 extends EntityRewriter<ClientboundPackets1
         });
 
         registerSetEntityData(ClientboundPackets1_13.SET_ENTITY_DATA, Types1_13_2.ENTITY_DATA_LIST, Types1_14.ENTITY_DATA_LIST);
+
+        protocol.registerClientbound(ClientboundPackets1_13.ENTITY_EVENT, wrapper -> {
+            final int entityId = wrapper.passthrough(Types.INT);
+            final byte event = wrapper.passthrough(Types.BYTE);
+            if (event == 3) {
+                EntityTracker1_14 tracker = tracker(wrapper.user());
+                tracker.addDying(entityId);
+
+                if (tracker.clientEntityId() != entityId) {
+                    // Set dying pose immediately
+                    PacketWrapper entityDataPacket = wrapper.create(ClientboundPackets1_14.SET_ENTITY_DATA);
+                    entityDataPacket.write(Types.VAR_INT, entityId);
+                    List<EntityData> entityDataList = new ArrayList<>();
+                    entityDataList.add(new EntityData(6, Types1_14.ENTITY_DATA_TYPES.poseType, 6));
+                    entityDataPacket.write(Types1_14.ENTITY_DATA_LIST, entityDataList);
+                    entityDataPacket.scheduleSend(Protocol1_13_2To1_14.class);
+                }
+            }
+        });
     }
 
     @Override
@@ -437,6 +427,8 @@ public class EntityPacketRewriter1_14 extends EntityRewriter<ClientboundPackets1
             pose = 4;
         } else if (isSneaking(flags)) {
             pose = 5;
+        } else if (tracker.isDying(entityId)) {
+            pose = 6;
         }
         return pose;
     }

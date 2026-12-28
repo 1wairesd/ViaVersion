@@ -55,48 +55,21 @@ public final class EntityPacketRewriter1_20_3 extends EntityRewriter<Clientbound
             }
         });
 
-        protocol.registerClientbound(ClientboundPackets1_20_2.LOGIN, new PacketHandlers() {
-            @Override
-            public void register() {
-                map(Types.INT); // Entity id
-                map(Types.BOOLEAN); // Hardcore
-                map(Types.STRING_ARRAY); // World List
-                map(Types.VAR_INT); // Max players
-                map(Types.VAR_INT); // View distance
-                map(Types.VAR_INT); // Simulation distance
-                map(Types.BOOLEAN); // Reduced debug info
-                map(Types.BOOLEAN); // Show death screen
-                map(Types.BOOLEAN); // Limited crafting
-                map(Types.STRING); // Dimension key
-                map(Types.STRING); // World
-                handler(worldDataTrackerHandlerByKey());
-                handler(wrapper -> sendChunksSentGameEvent(wrapper));
-            }
-        });
-
-        protocol.registerClientbound(ClientboundPackets1_20_2.RESPAWN, new PacketHandlers() {
-            @Override
-            public void register() {
-                map(Types.STRING); // Dimension
-                map(Types.STRING); // World
-                handler(worldDataTrackerHandlerByKey());
-                handler(wrapper -> sendChunksSentGameEvent(wrapper));
-            }
-        });
+        registerLogin1_20_2(ClientboundPackets1_20_2.LOGIN);
+        protocol.appendClientbound(ClientboundPackets1_20_2.LOGIN, this::sendChunksSentGameEvent);
+        registerRespawn1_19(ClientboundPackets1_20_2.RESPAWN);
+        protocol.appendClientbound(ClientboundPackets1_20_2.RESPAWN, this::sendChunksSentGameEvent);
 
         // https://github.com/ViaVersion/ViaVersion/issues/3630, should still investigate why sending it with respawn/login doesn't work on Velocity
         protocol.registerClientbound(ClientboundPackets1_20_2.INITIALIZE_BORDER, this::sendChunksSentGameEvent);
     }
 
     private void sendChunksSentGameEvent(final PacketWrapper wrapper) {
-        wrapper.send(Protocol1_20_2To1_20_3.class);
-        wrapper.cancel();
-
         // Make sure the loading screen is closed, continues old client behavior
         final PacketWrapper gameEventPacket = wrapper.create(ClientboundPackets1_20_3.GAME_EVENT);
         gameEventPacket.write(Types.UNSIGNED_BYTE, (short) 13);
         gameEventPacket.write(Types.FLOAT, 0F);
-        gameEventPacket.send(Protocol1_20_2To1_20_3.class);
+        gameEventPacket.sendAfter(wrapper, Protocol1_20_2To1_20_3.class);
     }
 
     @Override

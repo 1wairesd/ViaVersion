@@ -22,6 +22,8 @@
  */
 package com.viaversion.viaversion.api.connection;
 
+import com.google.common.base.Preconditions;
+import com.viaversion.viaversion.api.Via;
 import com.viaversion.viaversion.api.configuration.ViaVersionConfig;
 import com.viaversion.viaversion.api.data.entity.EntityTracker;
 import com.viaversion.viaversion.api.data.item.ItemHasher;
@@ -31,23 +33,24 @@ import com.viaversion.viaversion.api.protocol.packet.PacketTracker;
 import com.viaversion.viaversion.api.protocol.packet.PacketWrapper;
 import com.viaversion.viaversion.exception.InformativeException;
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufAllocator;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 import io.netty.handler.codec.CodecException;
 import java.util.Collection;
 import java.util.Map;
-import java.util.UUID;
 import java.util.function.Function;
 import org.checkerframework.checker.nullness.qual.Nullable;
 
 public interface UserConnection {
 
     /**
-     * Get an object from the storage.
+     * Get an object from the storage. Useful where protocol instances aren't readily available.
      *
      * @param objectClass The class of the object to get
      * @param <T>         The type of the class you want to get.
      * @return The requested object
+     * @see #storables(Protocol)
      */
     @Nullable <T extends StorableObject> T get(Class<T> objectClass);
 
@@ -69,27 +72,56 @@ public interface UserConnection {
     @Nullable <T extends StorableObject> T remove(Class<T> objectClass);
 
     /**
-     * Put an object into the stored objects based on class.
+     * Put an object into the stored objects based on class. Useful where protocol instances aren't readily available.
      *
      * @param object The object to store.
+     * @see #storables(Protocol)
      */
     void put(StorableObject object);
+
+    /**
+     * Holds protocol-specific data. Where protocol instances aren't readily available, use {@link #put(StorableObject)}.
+     *
+     * @param protocol protocol
+     * @param <T>      protocol-specific storables type
+     * @return protocol storables
+     * @throws IllegalArgumentException if the protocol does not have a valid return value for {@link Protocol#index()}
+     */
+    <T extends ProtocolStorables> T storables(Protocol<?, ?, ?, ?> protocol);
+
+    /**
+     * Holds protocol-specific data. Prefer using {@link #storables(Protocol)} where possible.
+     *
+     * @param protocolClass protocol class
+     * @param <T>           protocol-specific storables type
+     * @return protocol storables
+     * @throws IllegalArgumentException if the protocol does not have a valid return value for {@link Protocol#index()}
+     * @see #storables(Protocol)
+     */
+    default <T extends ProtocolStorables> T storables(final Class<? extends Protocol> protocolClass) {
+        return storables(Via.getManager().getProtocolManager().getProtocol(protocolClass));
+    }
 
     /**
      * Returns a collection of entity trackers currently registered.
      *
      * @return collection of entity trackers currently registered
      */
+    @Deprecated(forRemoval = true)
     Collection<EntityTracker> getEntityTrackers();
+
+    @Deprecated(forRemoval = true)
+    @Nullable <T extends EntityTracker> T getEntityTracker(Class<? extends Protocol> protocolClass);
 
     /**
      * Returns the entity tracker by the given protocol class if present.
      *
-     * @param protocolClass protocol class
-     * @param <T>           entity tracker type
+     * @param protocol protocol
+     * @param <T>      entity tracker type
      * @return entity tracker if present
+     * @see com.viaversion.viaversion.api.rewriter.EntityRewriter#tracker(UserConnection)
      */
-    @Nullable <T extends EntityTracker> T getEntityTracker(Class<? extends Protocol> protocolClass);
+    @Nullable <T extends EntityTracker> T getEntityTracker(Protocol<?, ?, ?, ?> protocol);
 
     /**
      * Adds an entity tracker to the user connection.
@@ -97,34 +129,43 @@ public interface UserConnection {
      *
      * @param protocolClass protocol class
      * @param tracker       entity tracker
+     * @deprecated use {@link #storables(Protocol)}
      */
+    @Deprecated(forRemoval = true)
     void addEntityTracker(Class<? extends Protocol> protocolClass, EntityTracker tracker);
+
+    /**
+     * Returns the item hasher by the given class if present.
+     *
+     * @param protocol protocol
+     * @param <T>      item hasher type
+     * @return item hasher if present
+     */
+    @Nullable <T extends ItemHasher> T getItemHasher(Protocol<?, ?, ?, ?> protocol);
 
     /**
      * Adds an item hasher to the user connection.
      *
      * @param protocolClass protocol class
      * @param itemHasher   item hasher
+     * @deprecated use {@link #storables(Protocol)}
      */
+    @Deprecated(forRemoval = true)
     void addItemHasher(Class<? extends Protocol> protocolClass, ItemHasher itemHasher);
 
-    /**
-     * Returns the item hasher by the given protocol class if present.
-     *
-     * @param protocolClass protocol class
-     * @param <T>           item hasher type
-     * @return item hasher if present
-     */
+    @Deprecated(forRemoval = true)
     @Nullable <T extends ItemHasher> T getItemHasher(Class<? extends Protocol> protocolClass);
 
     /**
-     * Returns the client world by the given protocol class if present.
+     * Returns the client world by the given class if present.
      *
      * @param protocolClass protocol class
      * @param <T>           client world type
      * @return client world if present
+     * @deprecated use {@link #storables(Protocol)}
      */
     @Nullable
+    @Deprecated(forRemoval = true)
     <T extends ClientWorld> T getClientWorld(Class<? extends Protocol> protocolClass);
 
     /**
@@ -134,6 +175,7 @@ public interface UserConnection {
      * @param protocolClass protocol class
      * @param clientWorld   client world
      */
+    @Deprecated(forRemoval = true)
     void addClientWorld(Class<? extends Protocol> protocolClass, ClientWorld clientWorld);
 
     /**
@@ -240,51 +282,80 @@ public interface UserConnection {
     boolean shouldTransformPacket();
 
     /**
-     * Transforms the clientbound packet contained in ByteBuf.
+     * Transforms an outgoing packet, clientbound on the server side and serverbound on the client side.
+     * <p>
+     * The given buffer is only read from.
      *
-     * @param buf            ByteBuf with packet id and packet contents
+     * @param allocator      allocator for the returned buffer
+     * @param buf            buffer with packet id and packet contents
      * @param cancelSupplier function called with original CancelException for generating the Exception when the packet is cancelled
+     * @return buffer with the transformed packet to be released by the caller, or the retained given buffer if nothing changed
      * @throws CodecException       if the packet should be cancelled (by netty)
      * @throws InformativeException if packet transforming failed
      */
-    void transformClientbound(ByteBuf buf, Function<Throwable, CodecException> cancelSupplier) throws InformativeException;
+    ByteBuf transformOutgoing(ByteBufAllocator allocator, ByteBuf buf, Function<Throwable, CodecException> cancelSupplier) throws InformativeException;
 
     /**
-     * Transforms the serverbound packet contained in ByteBuf.
+     * Transforms an incoming packet, serverbound on the server side and clientbound on the client side.
+     * <p>
+     * The given buffer is only read from.
      *
-     * @param buf            ByteBuf with packet id and packet contents
-     * @param cancelSupplier Function called with original CancelException for generating the Exception used when
-     *                       packet is cancelled
+     * @param allocator      allocator for the returned buffer
+     * @param buf            buffer with packet id and packet contents
+     * @param cancelSupplier function called with original CancelException for generating the Exception when the packet is cancelled
+     * @return buffer with the transformed packet to be released by the caller, or the retained given buffer if nothing changed
      * @throws CodecException       if the packet should be cancelled (by netty)
      * @throws InformativeException if packet transforming failed
      */
-    void transformServerbound(ByteBuf buf, Function<Throwable, CodecException> cancelSupplier) throws InformativeException;
+    ByteBuf transformIncoming(ByteBufAllocator allocator, ByteBuf buf, Function<Throwable, CodecException> cancelSupplier) throws InformativeException;
 
     /**
-     * Transforms the packet depending on whether the connection is clientside or not.
-     *
-     * @see #transformClientbound(ByteBuf, Function)
-     * @see #transformServerbound(ByteBuf, Function)
+     * @deprecated use {@link #transformOutgoing(ByteBufAllocator, ByteBuf, Function)} or {@link #transformIncoming(ByteBufAllocator, ByteBuf, Function)}
      */
-    default void transformOutgoing(ByteBuf buf, Function<Throwable, CodecException> cancelSupplier) throws InformativeException {
+    @Deprecated(forRemoval = true)
+    default void transformClientbound(ByteBuf buf, Function<Throwable, CodecException> cancelSupplier) throws InformativeException {
         if (isClientSide()) {
-            transformServerbound(buf, cancelSupplier);
+            transformIncoming(buf, cancelSupplier);
         } else {
-            transformClientbound(buf, cancelSupplier);
+            transformOutgoing(buf, cancelSupplier);
         }
     }
 
     /**
-     * Transforms the packet depending on whether the connection is clientside or not.
-     *
-     * @see #transformClientbound(ByteBuf, Function)
-     * @see #transformServerbound(ByteBuf, Function)
+     * @deprecated use {@link #transformOutgoing(ByteBufAllocator, ByteBuf, Function)} or {@link #transformIncoming(ByteBufAllocator, ByteBuf, Function)}
      */
-    default void transformIncoming(ByteBuf buf, Function<Throwable, CodecException> cancelSupplier) throws InformativeException {
+    @Deprecated(forRemoval = true)
+    default void transformServerbound(ByteBuf buf, Function<Throwable, CodecException> cancelSupplier) throws InformativeException {
         if (isClientSide()) {
-            transformClientbound(buf, cancelSupplier);
+            transformOutgoing(buf, cancelSupplier);
         } else {
-            transformServerbound(buf, cancelSupplier);
+            transformIncoming(buf, cancelSupplier);
+        }
+    }
+
+    /**
+     * @deprecated use {@link #transformOutgoing(ByteBufAllocator, ByteBuf, Function)} to avoid extra copies
+     */
+    @Deprecated(forRemoval = true)
+    default void transformOutgoing(ByteBuf buf, Function<Throwable, CodecException> cancelSupplier) throws InformativeException {
+        writeBack(transformOutgoing(buf.alloc(), buf, cancelSupplier), buf);
+    }
+
+    /**
+     * @deprecated use {@link #transformIncoming(ByteBufAllocator, ByteBuf, Function)} to avoid extra copies
+     */
+    @Deprecated(forRemoval = true)
+    default void transformIncoming(ByteBuf buf, Function<Throwable, CodecException> cancelSupplier) throws InformativeException {
+        writeBack(transformIncoming(buf.alloc(), buf, cancelSupplier), buf);
+    }
+
+    private static void writeBack(ByteBuf transformed, ByteBuf buf) {
+        try {
+            if (transformed != buf) {
+                buf.clear().writeBytes(transformed);
+            }
+        } finally {
+            transformed.release();
         }
     }
 

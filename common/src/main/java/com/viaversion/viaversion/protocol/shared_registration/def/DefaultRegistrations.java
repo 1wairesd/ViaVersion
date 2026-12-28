@@ -27,13 +27,15 @@ public final class DefaultRegistrations {
         SharedRegistrations.defaultRegistrations().registrations()
             .ranges(EntityRegistrations::entity, ProtocolVersion.v1_13, b -> b
                 .to(ProtocolVersion.v1_14_4, EntityRegistrations::registerEntityPackets1_13)
-                .to(ProtocolVersion.v1_16_2, EntityRegistrations::registerEntityPackets1_14_4)
-                .to(ProtocolVersion.v1_17_1, EntityRegistrations::registerEntityPackets1_16_2)
+                .to(ProtocolVersion.v1_17, EntityRegistrations::registerEntityPackets1_14_4)
+                .to(ProtocolVersion.v1_17_1, EntityRegistrations::registerEntityPackets1_17)
                 .to(ProtocolVersion.v1_19, EntityRegistrations::registerEntityPackets1_17_1)
                 .to(ProtocolVersion.v1_20_5, EntityRegistrations::registerEntityPackets1_19)
                 .to(ProtocolVersion.v1_21_4, EntityRegistrations::registerEntityPackets1_20_5)
                 .to(ProtocolVersion.v1_21_9, EntityRegistrations::registerEntityPackets1_21_4)
-                .since(EntityRegistrations::registerEntityPackets1_21_9)
+                .to(ProtocolVersion.v26_3, EntityRegistrations::registerEntityPackets1_21_9)
+                .to(ProtocolVersion.v26_4, EntityRegistrations::registerEntityPackets26_3)
+                .since(EntityRegistrations::registerEntityPackets26_4)
             )
 
             .ranges(ItemRegistrations::item, ProtocolVersion.v1_13, b -> b
@@ -50,7 +52,8 @@ public final class DefaultRegistrations {
             )
             .ranges(ItemRegistrations::structuredItem, ProtocolVersion.v1_21_5, b -> b
                 .to(ProtocolVersion.v1_21_6, ItemRegistrations::registerItemPackets1_21_5)
-                .since(ItemRegistrations::registerItemPackets1_21_6)
+                .to(ProtocolVersion.v26_3, ItemRegistrations::registerItemPackets1_21_6)
+                .since(ItemRegistrations::registerItemPackets26_3)
             )
 
             .ranges(BlockRegistrations::block, ProtocolVersion.v1_13, steps -> steps
@@ -71,7 +74,9 @@ public final class DefaultRegistrations {
                 .to(ProtocolVersion.v1_21_2, ParticleRegistrations::registerParticlePackets1_20_5)
                 .to(ProtocolVersion.v1_21_4, ParticleRegistrations::registerParticlePackets1_21_2)
                 .to(ProtocolVersion.v1_21_9, ParticleRegistrations::registerParticlePackets1_21_4)
-                .since(ParticleRegistrations::registerParticlePackets1_21_9)
+                .to(ProtocolVersion.v26_3, ParticleRegistrations::registerParticlePackets1_21_9)
+                .to(ProtocolVersion.v26_4, ParticleRegistrations::registerParticlePackets26_3)
+                .since(ParticleRegistrations::registerParticlePackets26_4)
             )
 
             .ranges(TextComponentRegistrations::text, ProtocolVersion.v1_12_2, b -> b
@@ -87,7 +92,8 @@ public final class DefaultRegistrations {
             )
             .ranges(TextComponentRegistrations::nbtText, ProtocolVersion.v1_21_5, b -> b
                 .to(ProtocolVersion.v26_2, TextComponentRegistrations::registerComponents1_21_5)
-                .since(TextComponentRegistrations::registerComponents26_2)
+                .to(ProtocolVersion.v26_3, TextComponentRegistrations::registerComponents26_2)
+                .since(TextComponentRegistrations::registerComponents26_3)
             )
 
             .ranges(ProtocolVersion.v1_17_1, sbeps -> sbeps
@@ -100,9 +106,15 @@ public final class DefaultRegistrations {
                 .to(ProtocolVersion.v1_19_3, RegistryRegistrations::registerSounds1_14)
                 .since(RegistryRegistrations::registerSounds1_19_3)
             )
+            .range(ProtocolVersion.v1_10, ProtocolVersion.v1_19_3, RegistryRegistrations::registerNamedSound1_10)
+            .since(ProtocolVersion.v1_14, RegistryRegistrations::registerStopSound1_14)
 
             .since(ProtocolVersion.v1_13, RegistryRegistrations::registerStatistics1_13)
-            .since(ProtocolVersion.v1_19, RegistryRegistrations::registerCommands1_19)
+            .ranges(ProtocolVersion.v1_19, b -> b
+                .to(ProtocolVersion.v26_4, RegistryRegistrations::registerCommands1_19)
+                .since(RegistryRegistrations::registerCommands26_4)
+            )
+
             .since(ProtocolVersion.v1_20_2, ConfigurationRegistrations::registerConfigurationStateSwitching)
             .since(ProtocolVersion.v1_21, RegistryRegistrations::registerRegistryData1_21)
             .since(ProtocolVersion.v1_21, RegistryRegistrations::registerAttributes1_21)
